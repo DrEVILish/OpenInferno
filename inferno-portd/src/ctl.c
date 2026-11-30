@@ -94,7 +94,7 @@ static void status(port_t *p, char *o, size_t sz)
             subs++;
             rcv += p->sub[k].status == SUB_RX_UNICAST || p->sub[k].status == SUB_RX_MULTICAST;
         }
-    outf(o, sz, "subs=%d\nsubs_receiving=%d\n", subs, rcv);
+    outf(o, sz, "subs=%d\nsubs_receiving=%d\nsubs_gen=%llu\n", subs, rcv, (unsigned long long)p->subs_gen);
     outf(o, sz, "hw_tx_packets=%u\nhw_rx_ok=%u\nhw_rx_late=%u\nhw_rx_early=%u\nhw_rx_bad=%u\nhw_rx_late_part=%u\n",
          port_rd(p->hw, INF_TX_PACKETS), port_rd(p->hw, INF_RX_OK), port_rd(p->hw, INF_RX_LATE), port_rd(p->hw, INF_RX_EARLY),
          port_rd(p->hw, INF_RX_BAD), port_rd(p->hw, INF_RX_LATE_PART));
@@ -109,6 +109,42 @@ static void status(port_t *p, char *o, size_t sz)
     outf(o, sz, "loop_gap_max_us=%llu\n", (unsigned long long)(p->tick_gap_max / 1000));
 }
 
+static const char *sub_status_name(int st)
+{
+    switch (st) {
+    case SUB_NONE:         return "none";
+    case SUB_UNRESOLVED:   return "unresolved";
+    case SUB_IN_PROGRESS:  return "in_progress";
+    case SUB_TOO_MANY:     return "too_many";
+    case SUB_TX_FAIL:      return "tx_fail";
+    case SUB_LATENCY:      return "latency";
+    case SUB_RX_UNICAST:   return "rx_unicast";
+    case SUB_RX_MULTICAST: return "rx_multicast";
+    default:               return "unknown";
+    }
+}
+
+static void subs_list(const port_t *p, char *o, size_t sz)
+{
+    char b[16];
+    for (int k = 0; k < MAX_CH; k++) {
+        const sub_t *s = &p->sub[k];
+        if (!s->active) continue;
+        unsigned txnum = 0;
+        uint32_t ip = 0;
+        if (s->flow >= 0 && s->flow < NRXF && p->rx[s->flow].used) {
+            const rxflow_t *r = &p->rx[s->flow];
+            if (s->slot >= 0 && s->slot < MAXFCH) {
+                txnum = r->txch[s->slot];
+                if (!txnum && r->state == 2) txnum = r->pend_txch[s->slot];
+            }
+            ip = r->src_ip ? r->src_ip : r->ctl_ip;
+        }
+        outf(o, sz, "rx=%d txch=%s txdev=%s txnum=%u status=%s ip=%s\n",
+             k + 1, s->txch, s->txhost, txnum, sub_status_name(s->status), ip_str(ip, b));
+    }
+}
+
 int ctl_exec(port_t *p, const char *line, char *out, size_t sz)
 {
     out[0] = 0;
@@ -116,6 +152,7 @@ int ctl_exec(port_t *p, const char *line, char *out, size_t sz)
     int n = sscanf(line, "%31s %127s %127s", cmd, a, b);
     if (n < 1) { outf(out, sz, "err empty\n"); return -1; }
     if (!strcmp(cmd, "status")) { status(p, out, sz); outf(out, sz, "ok\n"); return 0; }
+    if (!strcmp(cmd, "subs")) { subs_list(p, out, sz); outf(out, sz, "ok\n"); return 0; }
     if (!strcmp(cmd, "colsrc") && n >= 2) {
         /* model only: which transmitter column column k plays */
         int k = atoi(a) - 1, id, col;

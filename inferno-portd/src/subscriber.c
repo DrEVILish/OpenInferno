@@ -24,7 +24,7 @@ static int mtu_fpp(int nchb) { return nchb <= 45 ? 32 : nchb <= 91 ? 16 : 8; }
 
 int sub_status(const port_t *p, int k) { return k >= 0 && k < MAX_CH && p->sub[k].active ? p->sub[k].status : 0; }
 
-static void notify(port_t *p, int k) { p->changed_rx[k] = 1; p->any_changed = 1; }
+static void notify(port_t *p, int k) { p->changed_rx[k] = 1; p->any_changed = 1; p->subs_gen++; }
 
 static void set_status(port_t *p, int k, int st)
 {
@@ -156,6 +156,7 @@ static void on_fc_reply(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, u
                     int k = r->pend_col[c];
                     r->txch[c] = r->pend_txch[c];
                     r->col[c] = k >= 0 && k < p->channels && p->sub[k].active && p->sub[k].flow == f && p->sub[k].slot == c ? k : -1;
+                    if (r->col[c] >= 0) p->subs_gen++;
                 }
                 rx_program(p, f);
                 for (int k = 0; k < MAX_CH; k++) if (p->sub[k].active && p->sub[k].flow == f && p->sub[k].status < SUB_IN_PROGRESS) set_status(p, k, SUB_IN_PROGRESS);
@@ -378,6 +379,7 @@ static void attach_mcast(port_t *p, int k, const advch_t *a)
         memset(r, 0, sizeof(*r));
         r->used = 1; r->multicast = 1; r->state = 1;
         scopy(r->host, sizeof(r->host), s->txhost);
+        r->ctl_ip = a->ip;
         r->group = grp; r->gport = (uint16_t)port; r->bundle_id = a->bundle;
         r->nch = (int)nch; r->bps = (int)enc / 8;
         r->peer_latency_ns = (uint32_t)lat;

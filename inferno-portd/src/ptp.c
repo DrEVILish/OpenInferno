@@ -189,6 +189,7 @@ int ptp1_compare(const ptp1_ds_t *a, const ptp1_ds_t *b)
 typedef struct {
     int      used;
     uint8_t  uuid[6];
+    uint32_t ip;
     uint16_t port;
     ptp1_sync_t last;
     uint64_t rx[4];   /* the last Sync times (qualification: 2 within 4 intervals) */
@@ -223,6 +224,8 @@ struct ptp {
     int      ever_locked;       /* CLK-04: once locked, never step ToD until clockmode change or restart */
     int      step_holdover;     /* in HOLDOVER because a step was refused after lock */
     uint64_t step_holdover_log; /* rate-limit the refused-step warning */
+    uint64_t compete_log;       /* rate-limit competing-leader warnings */
+    uint8_t  compete_last_uuid[6];
     /* leader */
     uint16_t sync_pending_seq;
     int      sync_pending;
@@ -532,6 +535,7 @@ static void on_event(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint
         int i = fm_find(p, h.uuid, h.port, 1);
         if (i < 0) return;
         fm_t *f = &p->fm[i];
+        f->ip = sip;
         f->last = s;
         memmove(f->rx + 1, f->rx, sizeof(f->rx) - sizeof(f->rx[0]));
         f->rx[0] = g_now();
@@ -625,6 +629,8 @@ void ptp_set_role(ptp_t *p, int role, int steer)
     p->ever_locked = 0;
     p->step_holdover = 0;
     p->step_holdover_log = 0;
+    p->compete_log = 0;
+    p->st.competing_leader = 0;
     set_state(p, role == PTP_ROLE_OFF ? PTP_DISABLED : PTP_LISTENING, 0);
     p->start = g_now();
 }
@@ -649,6 +655,27 @@ static void bmca(ptp_t *p, uint64_t now)
         fm_ds(f, &d);
         if (best < 0 || ptp1_compare(&d, &bd) < 0) { best = i; bd = d; }
     }
+    /* Desk-leads (PTP_ROLE_LEADER): pin MASTER, never yield to any claim; log + expose console notice */
+    if (p->c.role == PTP_ROLE_LEADER) {
+        if (best >= 0) {
+            fm_t *cf = &p->fm[best];
+            p->st.competing_leader = 1;
+            p->st.competing_ip = cf->ip;
+            memcpy(p->st.competing_uuid, cf->uuid, 6);
+            if (!p->compete_log || memcmp(p->compete_last_uuid, cf->uuid, 6) != 0 || now - p->compete_log >= 10000000000ull) {
+                char cb[32];
+                LOGW("Another PTP leader on the Dante network: %s/%02x:%02x:%02x:%02x:%02x:%02x",
+                     ip_str(cf->ip, cb), cf->uuid[0], cf->uuid[1], cf->uuid[2], cf->uuid[3], cf->uuid[4], cf->uuid[5]);
+                memcpy(p->compete_last_uuid, cf->uuid, 6);
+                p->compete_log = now;
+            }
+        } else p->st.competing_leader = 0;
+        if (p->state != PTP_MASTER && (int64_t)(now - p->start) < (int64_t)(4 * MAX(sync_ns(p), 1000000000ull))) return;
+        p->parent = -1;
+        set_state(p, PTP_MASTER, 0);
+        return;
+    }
+    p->st.competing_leader = 0;
     ptp1_ds_t own;
     own_ds(p, &own);
     int lead = may_lead(p) && (best < 0 || ptp1_compare(&own, &bd) < 0);
@@ -660,6 +687,21 @@ static void bmca(ptp_t *p, uint64_t now)
         return;
     }
     if (best >= 0 && may_follow(p)) {
+        /* Sync-to-Dante (PTP_ROLE_FOLLOWER): refuse parent switch while the current leader is still heard */
+        if (p->c.role == PTP_ROLE_FOLLOWER && p->state == PTP_SLAVE && p->parent >= 0 &&
+            p->fm[p->parent].used && qualified(p, &p->fm[p->parent], now)) {
+            if (best != p->parent) {
+                fm_t *cf = &p->fm[best];
+                if (!p->compete_log || memcmp(p->compete_last_uuid, cf->uuid, 6) != 0 || now - p->compete_log >= 10000000000ull) {
+                    char cb[32];
+                    LOGW("PTP: ignoring competing leader %s/%02x:%02x:%02x:%02x:%02x:%02x while current leader is still heard",
+                         ip_str(cf->ip, cb), cf->uuid[0], cf->uuid[1], cf->uuid[2], cf->uuid[3], cf->uuid[4], cf->uuid[5]);
+                    memcpy(p->compete_last_uuid, cf->uuid, 6);
+                    p->compete_log = now;
+                }
+                best = p->parent;
+            }
+        }
         int changed = p->parent != best;
         p->parent = best;
         memcpy(p->st.leader_uuid, p->fm[best].uuid, 6);

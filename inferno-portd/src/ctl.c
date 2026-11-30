@@ -56,6 +56,12 @@ static void status(port_t *p, char *o, size_t sz)
              (unsigned long long)s.dresp_rx, s.servo_state);
         outf(o, sz, "ptp_leader=%02x%02x%02x%02x%02x%02x\n", s.leader_uuid[0], s.leader_uuid[1], s.leader_uuid[2], s.leader_uuid[3],
              s.leader_uuid[4], s.leader_uuid[5]);
+        if (s.competing_leader) {
+            char cb[32];
+            outf(o, sz, "ptp_notice=Another PTP leader on the Dante network: %s/%02x:%02x:%02x:%02x:%02x:%02x\n",
+                 ip_str(s.competing_ip, cb), s.competing_uuid[0], s.competing_uuid[1], s.competing_uuid[2],
+                 s.competing_uuid[3], s.competing_uuid[4], s.competing_uuid[5]);
+        }
     }
     outf(o, sz, "clock_ready=%d\n", !p->ptp || p->clock_ready);
     /* the desk clock owner: leader - Desk leads, follow - Sync to Dante (ctl clockmode); the mode in force, not the saved word */

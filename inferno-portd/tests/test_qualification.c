@@ -248,19 +248,27 @@ static void overlapping_parent(void)
     portd_opts_t oc=oa; oc.stratum=1;
     uint32_t sec,ns; dclock_now(A.clk,&sec,&ns);
     CHECK(portd_start(&C,mk(0,3,0,(uint64_t)sec*1000000000ull+ns),&oc)==0);
+    /* While A is still live, Sync-to-Dante (PTP_ROLE_FOLLOWER) refuses to switch to C. */
+    for(uint64_t end=vt+10000000000ull; vt<end;) {
+        vt+=1000000ull;
+        port_tick(&C,vt); port_tick(&A,vt); port_tick(&B,vt);
+    }
+    ptp_get_stats(B.ptp,&s);
+    CHECK(memcmp(s.leader_uuid,old.leader_uuid,6)==0 && ptp_clock_ready(B.ptp) && enables(&B)==3);
+    ptp_stats_t live; ptp_get_stats(A.ptp,&live);
+    CHECK(ptp_state(A.ptp)==PTP_MASTER && live.syncs_tx>a_before.syncs_tx);
+    /* Once A stops transmitting, B switches to C after timeout, mutes with 0 leak, and re-locks. */
+    ptp_set_role(A.ptp,PTP_ROLE_OFF,0);
     uint64_t selected=0, first_locked=0, reopened=0, leak=0;
     for(uint64_t end=vt+30000000000ull; vt<end;) {
         int off=selected && !enables(&B);
         model_get_stats(B.hw,&before);
         vt+=1000000ull;
-        /* C services shared upstream requests; A remains a live transmitting leader. */
         port_tick(&C,vt); port_tick(&A,vt); port_tick(&B,vt);
         ptp_get_stats(B.ptp,&s); model_get_stats(B.hw,&after);
         if(!selected && memcmp(s.leader_uuid,old.leader_uuid,6)) {
             selected=vt;
-            CHECK(s.state==PTP_SLAVE && ptp_state(A.ptp)==PTP_MASTER);
-            ptp_stats_t live; ptp_get_stats(A.ptp,&live);
-            CHECK(live.syncs_tx>a_before.syncs_tx);
+            CHECK(s.state==PTP_SLAVE);
             CHECK(!ptp_clock_ready(B.ptp) && enables(&B)==0);
             dclock_stats_t d; dclock_get_stats(B.clk,&d);
             CHECK(!d.locked && s.servo_state!=SERVO_LOCKED);

@@ -128,6 +128,9 @@ typedef struct {
     double   offset_ns, delay_ns;   /* the last follower measurement */
     uint64_t syncs_rx, syncs_tx, fups_rx, fups_tx, dreq_tx, dreq_rx, dresp_tx, dresp_rx, samples;
     int      servo_state;
+    int      competing_leader;      /* 1 when Desk leads (PTP_ROLE_LEADER) hears another PTP leader */
+    uint32_t competing_ip;
+    uint8_t  competing_uuid[6];
 } ptp_stats_t;
 void   ptp_get_stats(const ptp_t *p, ptp_stats_t *s);
 

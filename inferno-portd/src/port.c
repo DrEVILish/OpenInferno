@@ -5,6 +5,7 @@
 #include "portd.h"
 #include "clock.h"
 #include "ptp.h"
+#include "relay.h"
 #include "regs.h"
 #include "util.h"
 
@@ -360,6 +361,7 @@ void port_tick(port_t *p, uint64_t now)
         }
     }
     if (p->clk) dclock_tick(p->clk, now);
+    if (p->relay) relay_poll(p->relay, now);
     if (p->dirty && p->state_path[0] && now >= p->next_save) {
         if (settings_save(p) == 0) p->dirty = 0;
         p->next_save = now + 1000000000ull;

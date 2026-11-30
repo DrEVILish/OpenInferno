@@ -17,6 +17,8 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 static uint64_t vt = 5000000000ull;
 static uint64_t vnow(void) { return vt; }
@@ -801,6 +803,80 @@ static void test_ctl_subs(void)
     free(W); W = NULL;
 }
 
+
+static int recv_fd_reply(int cfd, char *buf, size_t sz, int *out_fd)
+{
+    *out_fd = -1;
+    struct iovec iov = { buf, sz - 1 };
+    union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov = &iov; mh.msg_iovlen = 1;
+    mh.msg_control = u.b; mh.msg_controllen = sizeof(u.b);
+    ssize_t n = recvmsg(cfd, &mh, 0);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS && cm->cmsg_len >= CMSG_LEN(sizeof(int)))
+            memcpy(out_fd, CMSG_DATA(cm), sizeof(int));
+    return (int)n;
+}
+
+static void test_ctl_relay_smoke(void)
+{
+    TEST("AOIP-05: ctl relay open (SCM_RIGHTS), claim/join/close verbs, disconnect cleanup, and status relay=");
+    if (A.hw) { portd_stop(&A); A.hw->ops->close(A.hw); A.hw = NULL; }
+    if (B.hw) { portd_stop(&B); B.hw->ops->close(B.hw); B.hw = NULL; }
+    W = model_wire_new();
+    port_defaults(&A); port_defaults(&B);
+    A.n = 0; snprintf(A.desk, sizeof(A.desk), "FOH"); A.mac[5] = 0x11; A.lat_mode = 3;
+    B.n = 1; snprintf(B.desk, sizeof(B.desk), "MON"); B.mac[5] = 0x22; B.lat_mode = 3;
+    portd_opts_t ob = { 1, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&A, mk(0, 1, 0.0, TOD_L), &ob) == 0);
+    CHECK(portd_start(&B, mk(1, 2, 0.0, TOD_L), &ob) == 0);
+    run(5.0);
+    char out[16384];
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && strstr(out, "relay=closed\n") != NULL);
+    CHECK(ctl_exec(&B, "relay claim udp 4440", out, sizeof(out)) != 0);
+    CHECK(ctl_exec(&B, "relay claim udp 8705", out, sizeof(out)) != 0);   /* refused while closed */
+    CHECK(ctl_exec(&B, "relay join 224.0.0.251", out, sizeof(out)) != 0);
+
+    /* real Unix ctl socket: "relay open" returns ok + socketpair peer fd via SCM_RIGHTS */
+    char spath[96];
+    snprintf(spath, sizeof(spath), "/tmp/openinferno-relay-ctl-%d.sock", (int)getpid());
+    ctl_t ctl;
+    CHECK(ctl_listen(&ctl, spath) == 0);
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(cfd >= 0);
+    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX; snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", spath);
+    CHECK(connect(cfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    const char *req = "relay open\n";
+    CHECK(send(cfd, req, strlen(req), 0) == (ssize_t)strlen(req));
+    ctl_poll(&ctl, &B);
+    char rep[64] = "";
+    int rfd = -1;
+    CHECK(recv_fd_reply(cfd, rep, sizeof(rep), &rfd) > 0 && !strcmp(rep, "ok\n") && rfd >= 0);
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && strstr(out, "relay=open\n") != NULL);
+    CHECK(ctl_exec(&B, "relay claim tcp-ephemeral 50000 50999", out, sizeof(out)) == 0);
+    CHECK(ctl_exec(&B, "relay claim udp 8705", out, sizeof(out)) == 0);
+    CHECK(ctl_exec(&B, "relay claim udp 4440", out, sizeof(out)) != 0);   /* reserved ARC still refused */
+    CHECK(ctl_exec(&B, "relay join 224.0.0.232", out, sizeof(out)) == 0);
+    CHECK(ctl_exec(&B, "relay join 224.0.0.251", out, sizeof(out)) != 0); /* mDNS still refused */
+    /* peer closes socketpair -> next port_tick cleans up to relay=closed */
+    close(rfd);
+    run(0.01);
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && strstr(out, "relay=closed\n") != NULL);
+    close(cfd);
+    ctl_close(&ctl);
+    unlink(spath);
+
+    portd_stop(&A); A.hw->ops->close(A.hw); A.hw = NULL;
+    portd_stop(&B); B.hw->ops->close(B.hw); B.hw = NULL;
+    free(W); W = NULL;
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -945,5 +1021,6 @@ int main(void)
     clockmode_switch();
     clockmode_trim();
     test_ctl_subs();
+    test_ctl_relay_smoke();
     return t_done("test_inproc");
 }

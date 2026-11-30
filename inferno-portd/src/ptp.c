@@ -186,6 +186,10 @@ int ptp1_compare(const ptp1_ds_t *a, const ptp1_ds_t *b)
 
 /* ---- the engine */
 #define NFM 8
+/* CLK-03: the largest step from the filtered delay one Delay_Resp may bring. The filter takes 1/8 of a sample, so an
+ * accepted sample moves the delay (and the offset) by at most 125 us: below the 200 us after-lock window, so one
+ * sample can never push a locked follower into HOLDOVER */
+#define PTP_DELAY_JUMP_NS 1000000.0
 typedef struct {
     int      used;
     uint8_t  uuid[6];
@@ -217,6 +221,7 @@ struct ptp {
     int      t3_ok;
     double   delay_ns;
     int      have_delay;
+    uint64_t delay_log;         /* rate-limit the refused-Delay_Resp warning */
     servo_t  servo;
     uint64_t last_sample, bad_since;
     uint64_t good_since;        /* the run of good samples (locked, |offset| < c.ready_ns) began; 0: none */
@@ -585,7 +590,15 @@ static void on_general(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, ui
         if (p->t1 && p->t2) {
             double ms = (double)ts_diff(p->t2, p->t1), sm = (double)ts_diff(p->t4, p->t3);
             double dl = (ms + sm) / 2.0;
-            if (dl > -1e6 && dl < 1e7) {
+            /* CLK-03: a path delay is never negative; once filtered, a sample more than PTP_DELAY_JUMP_NS off is
+             * refused (a spoof matching req_seq, or a stale pair), never folded in */
+            if (dl < 0 || dl >= 1e7 || (p->have_delay && fabs(dl - p->delay_ns) > PTP_DELAY_JUMP_NS)) {
+                uint64_t now = g_now();
+                if (!p->delay_log || now - p->delay_log >= 10000000000ull) {
+                    LOGW("PTP: Delay_Resp delay %.0f ns (filtered %.0f ns) refused", dl, p->have_delay ? p->delay_ns : 0.0);
+                    p->delay_log = now;
+                }
+            } else {
                 p->delay_ns = p->have_delay ? p->delay_ns + (dl - p->delay_ns) / 8.0 : dl;
                 p->have_delay = 1;
                 p->st.delay_ns = p->delay_ns;

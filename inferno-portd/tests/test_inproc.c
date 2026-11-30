@@ -337,7 +337,7 @@ static void mute_until_ready(void)
            (unsigned long long)leak, subs);
     TEST("mute gate: after the re-acquire, unmuted 1 s after ready again");
     CHECKF(tg > 0 && ton - tg > 0.999 && ton - tg < 1.3, "unmuted %.3f s after good", ton - tg);
-    TEST("D4 persistent leader phase fault: mute before reacquisition step, real packets resume");
+    TEST("CLK-04 persistent leader phase fault: mute and HOLDOVER with no step; clockmode follow steps and resumes packets");
     dclock_stats_t before, after;
     dclock_get_stats(B.clk, &before);
     uint64_t fault = vt;
@@ -349,14 +349,21 @@ static void mute_until_ready(void)
     for (int i=0; i<1500; i++) {
         run(.001);
         dclock_get_stats(B.clk, &after);
+        CHECK(after.steps == before.steps);
+    }
+    CHECK(after.mode == DCLK_HOLDOVER);
+    CHECK(after.ppb != 0);
+    CHECK(ctl_exec(&B, "clockmode follow", out, sizeof(out)) == 0 && strstr(out, "ok"));
+    for (int i=0; i<2000; i++) {
+        run(.001);
+        dclock_get_stats(B.clk, &after);
         if(after.steps>before.steps) { CHECK(enables(&B)==0); break; }
     }
     CHECK(after.steps>before.steps);
-    CHECK(after.ppb != 0);
     until_unmuted(60, &tg, &ton, &leak, &subs);
     CHECKF(ton>0 && leak==0, "return %.3f leak %llu",ton,(unsigned long long)leak);
-    model_get_stats(B.hw, &m0); run(3); model_get_stats(B.hw, &m);
-    CHECK(m.rx_media>m0.rx_media && m.tx_media>m0.tx_media);
+    model_get_stats(B.hw, &m0); run(12); model_get_stats(B.hw, &m);
+    CHECKF(m.rx_media>m0.rx_media && m.tx_media>m0.tx_media, "rx +%llu tx +%llu en %d", (unsigned long long)(m.rx_media-m0.rx_media), (unsigned long long)(m.tx_media-m0.tx_media), enables(&B));
     printf("fault mute %.3f s, resumed %.3f s after fault (actual model packets)\n",
            (muted-fault)*1e-9, ton-fault*1e-9);
 

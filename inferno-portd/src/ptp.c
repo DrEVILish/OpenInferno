@@ -220,6 +220,9 @@ struct ptp {
     uint64_t last_sample, bad_since;
     uint64_t good_since;        /* the run of good samples (locked, |offset| < c.ready_ns) began; 0: none */
     int      cold_done;         /* the first Sync followed since the start was seen (its step: sample) */
+    int      ever_locked;       /* CLK-04: once locked, never step ToD until clockmode change or restart */
+    int      step_holdover;     /* in HOLDOVER because a step was refused after lock */
+    uint64_t step_holdover_log; /* rate-limit the refused-step warning */
     /* leader */
     uint16_t sync_pending_seq;
     int      sync_pending;
@@ -406,12 +409,45 @@ static int fm_find(ptp_t *p, const uint8_t *uuid, uint16_t port, int create)
     return fr;
 }
 
+/* CLK-04: once locked, never step ToD; enter HOLDOVER and log (rate-limited). Only clockmode change or restart clears ever_locked. */
+static void enter_step_holdover(ptp_t *p, double off, uint64_t now)
+{
+    if (!p->step_holdover || now - p->step_holdover_log >= 10000000000ull) {
+        LOGW("PTP: offset %.0f ns after lock; refusing step, entering HOLDOVER", off);
+        p->step_holdover_log = now;
+    }
+    if (p->mute) p->mute(p->mute_ctx);
+    p->step_holdover = 1;
+    p->good_since = 0;
+    p->bad_since = 0;
+    p->st.servo_state = SERVO_UNLOCKED;
+    p->st.offset_ns = off;
+    p->last_sample = now;
+    if (p->clk) {
+        dclock_set_locked(p->clk, 0);
+        dclock_set_mode(p->clk, DCLK_HOLDOVER);
+    }
+}
+
 static void sample(ptp_t *p)
 {
     if (!p->t1_ok || !p->t2_ok) return;
     int64_t ms = ts_diff(p->t2, p->t1);
     uint64_t now = g_now();
     double observed = (double)ms - (p->have_delay ? p->delay_ns : 0);
+    if (p->c.steer && p->clk && p->step_holdover) {
+        if (fabs(observed) > 200000) {
+            enter_step_holdover(p, observed, now);
+            p->t1_ok = p->t2_ok = 0;
+            return;
+        }
+        p->step_holdover = 0;
+        p->bad_since = 0;
+        p->servo.last_ppb = dclock_freq(p->clk);
+        servo_init(&p->servo);
+        p->cold_done = 1;
+        dclock_set_mode(p->clk, DCLK_FOLLOWER);
+    }
     if (p->c.steer && p->clk && p->st.servo_state == SERVO_LOCKED) {
         if (fabs(observed) > 200000) {
             if (!p->bad_since) p->bad_since = now;
@@ -422,21 +458,20 @@ static void sample(ptp_t *p)
                 p->t1_ok = p->t2_ok = 0;
                 return;
             } else {
-                /* Mute the real port before resetting acquisition or stepping ToD. */
-                if (p->mute) p->mute(p->mute_ctx);
-                p->good_since = 0;
-                p->servo.last_ppb = dclock_freq(p->clk);
-                servo_init(&p->servo);
-                p->st.servo_state = SERVO_UNLOCKED;
-                p->cold_done = 0;
-                dclock_set_locked(p->clk, 0);
-                p->bad_since = 0;
+                enter_step_holdover(p, observed, now);
+                p->t1_ok = p->t2_ok = 0;
+                return;
             }
         } else p->bad_since = 0;
     }
     if (!p->cold_done && p->c.steer && p->clk) {
         p->cold_done = 1;
         if (llabs(ms) > PTP_COLD_STEP_NS) {
+            if (p->ever_locked) {
+                enter_step_holdover(p, (double)ms, now);
+                p->t1_ok = p->t2_ok = 0;
+                return;
+            }
             if (p->mute) p->mute(p->mute_ctx);
             dclock_step(p->clk, -ms);
             p->st.servo_state = SERVO_JUMP;
@@ -458,6 +493,11 @@ static void sample(ptp_t *p)
             int r = servo_sample(&p->servo, off, g_now(), &ppb, &step);
             p->st.servo_state = r;
             if (r == SERVO_JUMP) {
+                if (p->ever_locked) {
+                    enter_step_holdover(p, off, now);
+                    p->t1_ok = p->t2_ok = 0;
+                    return;
+                }
                 LOGI("PTP: offset %.0f ns, stepping", off);
                 if (p->mute) p->mute(p->mute_ctx);
                 p->good_since = 0;
@@ -467,7 +507,9 @@ static void sample(ptp_t *p)
                 p->t3_ok = 0; /* a Delay_Resp from before the step cannot measure the new clock */
                 p->t1 = p->t2 = 0;
             } else if (r != SERVO_UNLOCKED || ppb != 0.0) dclock_set_freq(p->clk, ppb);
-            dclock_set_locked(p->clk, r == SERVO_LOCKED && fabs(off) < 20000.0);
+            int locked = r == SERVO_LOCKED && fabs(off) < 20000.0;
+            if (locked) p->ever_locked = 1;
+            dclock_set_locked(p->clk, locked);
         }
         if (fabs(off) < (p->c.ready_ns > 0 ? p->c.ready_ns : PTP_READY_NS) && (!p->c.steer || p->st.servo_state == SERVO_LOCKED)) {
             if (!p->good_since) p->good_since = g_now();
@@ -580,6 +622,9 @@ void ptp_set_role(ptp_t *p, int role, int steer)
     p->c.role = role;
     p->c.steer = steer;
     p->parent = -1;
+    p->ever_locked = 0;
+    p->step_holdover = 0;
+    p->step_holdover_log = 0;
     set_state(p, role == PTP_ROLE_OFF ? PTP_DISABLED : PTP_LISTENING, 0);
     p->start = g_now();
 }
@@ -667,7 +712,7 @@ double ptp_ready_ns(int sw_stamps, uint32_t ready_us)
 int ptp_clock_ready(const ptp_t *p)
 {
     if (p->c.role == PTP_ROLE_LEADER || p->c.role == PTP_ROLE_OFF || p->state == PTP_MASTER) return 1;
-    return p->state == PTP_SLAVE && !p->lost && p->good_since && p->last_sample &&
+    return p->state == PTP_SLAVE && !p->lost && !p->step_holdover && p->good_since && p->last_sample &&
            g_now() - p->last_sample <= 500000000ull &&
            p->last_sample - p->good_since >= PTP_READY_HOLD_NS;
 }

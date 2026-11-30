@@ -16,6 +16,7 @@
 #include "../src/util.h"
 
 #include <math.h>
+#include <unistd.h>
 #include <string.h>
 
 #define R0 0x00200000u
@@ -214,17 +215,23 @@ static void test_go_leader(void)
         CHECKF(worst_rate(t0) <= 5.0 + 2.0 * LSB_PPM, "%.2f ppm in 1 s", worst_rate(t0));
         CHECKF(worst_phase(t0, DCLK_LEADER) < 0.1, "leader phase %.3f samples", worst_phase(t0, DCLK_LEADER));
 
-        printf("- GO LEADER, the source back after %.0f s: B follows again, the ratio glides from R0 to the tracked one%s\n",
-               outage, k ? " (time of day stepped)" : "");
+        printf("- GO LEADER, the source back after %.0f s: step refused until clockmode follow, then glides from R0 to the tracked one\n",
+               outage);
         dclock_stats_t c;
         dclock_get_stats(B.clk, &c);
         uint64_t steps = c.steps;
         model_wire_cut(W, 0);
+        run(5.0);
+        dclock_get_stats(B.clk, &c);
+        CHECKF(c.steps == steps && c.mode == DCLK_LEADER && !c.locked, "step refused: steps %llu -> %llu mode %d locked %d",
+               (unsigned long long)steps, (unsigned long long)c.steps, c.mode, c.locked);
+        char out[256];
+        CHECK(ctl_exec(&B, "clockmode follow", out, sizeof(out)) == 0 && strstr(out, "ok"));
         uint64_t t1 = vt;
         run(150.0);
         dclock_get_stats(B.clk, &c);
         CHECKF(c.mode == DCLK_FOLLOWER && c.locked, "mode %d locked %d", c.mode, c.locked);
-        CHECKF(c.steps >= steps && c.steps <= steps + 2, "time of day steps %llu -> %llu", (unsigned long long)steps,
+        CHECKF(c.steps >= steps + 1 && c.steps <= steps + 2, "time of day steps %llu -> %llu", (unsigned long long)steps,
                (unsigned long long)c.steps);
         CHECKF(fabs(ratio_ppm() - track) < 1.0 && fabs(c.audio_phase) < 0.1, "ratio %.2f (tracked %.2f) phase %.3f", ratio_ppm(), track,
                c.audio_phase);
@@ -266,6 +273,9 @@ static void test_clockfail_runtime(void)
     run(2.0);
     CHECKF(mode() == DCLK_HOLDOVER && fabs(ratio_ppm()) < 1e-9, "mode %d ratio %.3f", mode(), ratio_ppm());
     model_wire_cut(W, 0);
+    run(5.0);
+    CHECKF(mode() == DCLK_HOLDOVER, "step refused on return from R0: mode %d", mode());
+    CHECK(ctl_exec(&B, "clockmode follow", out, sizeof(out)) == 0 && strstr(out, "ok"));
     run(150.0);
     CHECKF(mode() == DCLK_FOLLOWER && fabs(ratio_ppm() - track) < 1.0, "mode %d ratio %.2f", mode(), ratio_ppm());
     CHECK(ctl_exec(&B, "clockfail master", out, sizeof(out)) == 0 && strstr(out, "ok"));   /* the old word */
@@ -397,6 +407,91 @@ static void test_cold_start(double days)
     b_tod_off = 3123456789;
 }
 
+
+static FILE *clk_log_tf;
+static int clk_log_fd = -1;
+static void clk_log_begin(void)
+{
+    fflush(stderr);
+    clk_log_tf = tmpfile();
+    clk_log_fd = dup(2);
+    if (clk_log_tf) dup2(fileno(clk_log_tf), 2);
+    g_log_level = LOG_WARN;
+}
+static void clk_log_end(char *buf, size_t sz)
+{
+    fflush(stderr);
+    g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
+    buf[0] = 0;
+    if (clk_log_fd >= 0) { dup2(clk_log_fd, 2); close(clk_log_fd); clk_log_fd = -1; }
+    if (clk_log_tf) {
+        rewind(clk_log_tf);
+        size_t n = fread(buf, 1, sz - 1, clk_log_tf);
+        buf[n] = 0;
+        fclose(clk_log_tf);
+        clk_log_tf = NULL;
+    }
+}
+
+/* CLK-04: once locked, never step ToD (enter HOLDOVER + log instead); step only on clockmode change or restart */
+static void test_no_step_after_lock(void)
+{
+    setup(0, -2);
+    double track = settle();
+    dclock_stats_t c;
+    dclock_get_stats(B.clk, &c);
+    uint64_t steps0 = c.steps;
+    char log[8192], out[256];
+
+    TEST("CLK-04: leader steps +10 ms after lock: follower refuses step, enters HOLDOVER and logs it");
+    clk_log_begin();
+    dclock_step(A.clk, 10000000LL);
+    run(5.0);
+    clk_log_end(log, sizeof(log));
+    dclock_get_stats(B.clk, &c);
+    CHECKF(c.steps == steps0, "steps %llu -> %llu (must not step after lock)",
+           (unsigned long long)steps0, (unsigned long long)c.steps);
+    CHECKF(c.mode == DCLK_HOLDOVER && !c.locked, "mode %d locked %d (want HOLDOVER, unlocked)", c.mode, c.locked);
+    CHECKF(fabs(ratio_ppm() - track) < 1.5, "ratio %.2f (tracked %.2f)", ratio_ppm(), track);
+    CHECKF(strstr(log, "HOLDOVER") != NULL && strstr(log, "refusing step") != NULL, "log: %s", log);
+
+    TEST("CLK-04: explicit clockmode change (leader -> follow) allows a step to re-lock");
+    CHECK(ctl_exec(&B, "clockmode leader", out, sizeof(out)) == 0 && strstr(out, "ok"));
+    run(1.0);
+    CHECK(ctl_exec(&B, "clockmode follow", out, sizeof(out)) == 0 && strstr(out, "ok"));
+    run(40.0);
+    dclock_get_stats(B.clk, &c);
+    CHECKF(c.steps > steps0 && c.mode == DCLK_FOLLOWER && c.locked,
+           "after clockmode change: steps %llu -> %llu mode %d locked %d",
+           (unsigned long long)steps0, (unsigned long long)c.steps, c.mode, c.locked);
+
+    TEST("CLK-04: locked again, another +10 ms step is refused; restart allows a step to re-lock");
+    uint64_t steps1 = c.steps;
+    clk_log_begin();
+    dclock_step(A.clk, 10000000LL);
+    run(5.0);
+    clk_log_end(log, sizeof(log));
+    dclock_get_stats(B.clk, &c);
+    CHECKF(c.steps == steps1 && c.mode == DCLK_HOLDOVER && !c.locked,
+           "second jump: steps %llu -> %llu mode %d locked %d",
+           (unsigned long long)steps1, (unsigned long long)c.steps, c.mode, c.locked);
+    CHECKF(strstr(log, "HOLDOVER") != NULL && strstr(log, "refusing step") != NULL, "log: %s", log);
+
+    hw_t *hb = B.hw;
+    portd_stop(&B);
+    port_defaults(&B);
+    B.n = 1; snprintf(B.desk, sizeof(B.desk), "MON"); B.mac[5] = 0x22;
+    portd_opts_t ob = { 1, 1, 1, 0, R0, PTP_ROLE_FOLLOWER, 1, -2, 0, acq_ppm_s, 0, 0 };
+    CHECK(portd_start(&B, hb, &ob) == 0);
+    run(40.0);
+    dclock_get_stats(B.clk, &c);
+    CHECKF(c.steps >= 1 && c.mode == DCLK_FOLLOWER && c.locked,
+           "after restart: steps %llu mode %d locked %d",
+           (unsigned long long)c.steps, c.mode, c.locked);
+
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -409,6 +504,7 @@ int main(void)
     test_rate_change_stale();
     test_cold_start(34.0);
     test_cold_start(-34.0);
+    test_no_step_after_lock();
     /* the PRO1's default: the glide at the loop's 5 ppm/s (the phase moves with it), then locked */
     test_acquisition(50.0, 0, 12.0, 30.0, 13.0, 12);
     test_acquisition(-50.0, 0, 12.0, 30.0, 13.0, 12);

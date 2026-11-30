@@ -492,6 +492,126 @@ static void test_no_step_after_lock(void)
     teardown();
 }
 
+
+/* send a synthetic PTPv1 Sync from a competing leader with stratum=0, preferred=1, uuid=00:00:00:00:00:01 via sender->net */
+static void send_competing_sync(port_t *sender, uint16_t seq, uint32_t sec, uint32_t ns)
+{
+    static const uint8_t cuuid[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    ptp1_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.subdomain, "_DFLT", 5);
+    h.msgtype = 1; h.comm = 1;
+    memcpy(h.uuid, cuuid, 6);
+    h.port = 1; h.seq = seq; h.control = PTP1_SYNC;
+    ptp1_sync_t sy;
+    memset(&sy, 0, sizeof(sy));
+    sy.sec = sec; sy.ns = ns;
+    sy.gm.preferred = 1;
+    sy.gm.stratum = 0;   /* strictly better than stratum 4 */
+    memcpy(sy.gm.ident, "DFLT", 4);
+    sy.gm.variance = -4000;
+    memcpy(sy.gm.uuid, cuuid, 6);
+    sy.sync_interval = -2;
+    sy.local_stratum = 0;
+    memcpy(sy.local_ident, "DFLT", 4);
+    sy.local_variance = -4000;
+    uint8_t b[124];
+    ptp1_put_sync(b, &h, &sy);
+    net_udp_send(sender->net, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, b, 124, NULL);
+}
+
+static int count_substr(const char *hay, const char *ndl)
+{
+    int n = 0;
+    for (const char *x = hay; (x = strstr(x, ndl)) != NULL; x++) n++;
+    return n;
+}
+
+static void test_ptp_leader_pin_and_sticky(void)
+{
+    char log[8192], out[16384];
+    ptp_stats_t ps;
+    dclock_stats_t cs;
+
+    /* 1. Desk-leads (PTP_ROLE_LEADER) pins MASTER against a stratum-0 preferred competitor */
+    TEST("PTP Desk-leads: pins MASTER against stratum-0 preferred competitor, logs notice (rate-limited), exposes ptp_notice");
+    W = model_wire_new();
+    port_defaults(&A); port_defaults(&B);
+    A.n = 0; snprintf(A.desk, sizeof(A.desk), "FOH"); A.mac[5] = 0x11;
+    B.n = 1; snprintf(B.desk, sizeof(B.desk), "MON"); B.mac[5] = 0x22;
+    portd_opts_t oa = { 1, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    portd_opts_t ob = { 1, 1, 1, 0, R0, PTP_ROLE_LEADER, 1, -2, 0, acq_ppm_s, 0, 0 };
+    CHECK(portd_start(&A, mk(0, 1, 0.0, 0.0, 1760000000ull * 1000000000ull, 0), &oa) == 0);
+    CHECK(portd_start(&B, mk(1, 2, 0.0, 0.0, 1760000000ull * 1000000000ull, 1), &ob) == 0);
+    ns = 0;
+    run(6.0);
+    ptp_get_stats(B.ptp, &ps);
+    CHECKF(ps.state == PTP_MASTER, "B should be MASTER, got %s", ptp_state_name(ps.state));
+
+    clk_log_begin();
+    for (uint16_t seq = 1; seq <= 24; seq++) {
+        uint32_t sec, nsec;
+        dclock_now(B.clk, &sec, &nsec);
+        send_competing_sync(&A, seq, sec, nsec);
+        run(0.25);
+    }
+    clk_log_end(log, sizeof(log));
+    ptp_get_stats(B.ptp, &ps);
+    CHECKF(ps.state == PTP_MASTER, "B yielded! state %s", ptp_state_name(ps.state));
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "ptp_notice=Another PTP leader on the Dante network:") != NULL &&
+           strstr(out, "00:00:00:00:00:01") != NULL, "status missing ptp_notice: %s", out);
+    CHECKF(count_substr(log, "Another PTP leader on the Dante network:") == 1,
+           "expected 1 rate-limited warning in 6 s, log: %s", log);
+
+    /* Competitor stops: after > 8 s expiry, ptp_notice clears */
+    run(10.0);
+    ptp_get_stats(B.ptp, &ps);
+    CHECK(ps.state == PTP_MASTER);
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && strstr(out, "ptp_notice=") == NULL);
+    teardown();
+
+    /* 2. Sync-to-Dante (PTP_ROLE_FOLLOWER) refuses parent change while current leader is heard; switches on loss or re-select */
+    TEST("PTP Sync-to-Dante: refuses parent switch while current leader is heard; switches after leader loss (0 steps)");
+    setup(0, -2);
+    settle();
+    ptp_get_stats(B.ptp, &ps);
+    dclock_get_stats(B.clk, &cs);
+    uint64_t steps0 = cs.steps;
+    CHECKF(ps.state == PTP_SLAVE && ps.leader_uuid[5] == 0x11 && cs.locked,
+           "initial lock: state %s leader %02x locked %d", ptp_state_name(ps.state), ps.leader_uuid[5], cs.locked);
+
+    clk_log_begin();
+    for (uint16_t seq = 1; seq <= 24; seq++) {
+        uint32_t sec, nsec;
+        dclock_now(A.clk, &sec, &nsec);
+        send_competing_sync(&A, seq, sec, nsec);
+        run(0.25);
+    }
+    clk_log_end(log, sizeof(log));
+    ptp_get_stats(B.ptp, &ps);
+    dclock_get_stats(B.clk, &cs);
+    CHECKF(ps.state == PTP_SLAVE && ps.leader_uuid[5] == 0x11 && cs.locked && cs.steps == steps0,
+           "switched while leader alive! state %s leader %02x locked %d steps %llu->%llu",
+           ptp_state_name(ps.state), ps.leader_uuid[5], cs.locked, (unsigned long long)steps0, (unsigned long long)cs.steps);
+    CHECKF(count_substr(log, "ignoring competing leader") == 1, "expected 1 rate-limited ignore log, log: %s", log);
+
+    /* Switch A to PTP_ROLE_OFF while competitor 00..01 keeps sending Syncs */
+    ptp_set_role(A.ptp, PTP_ROLE_OFF, 0);
+    for (uint16_t seq = 25; seq <= 72; seq++) {
+        uint32_t sec, nsec;
+        dclock_now(A.clk, &sec, &nsec);
+        send_competing_sync(&A, seq, sec, nsec);
+        run(0.25);
+    }
+    ptp_get_stats(B.ptp, &ps);
+    dclock_get_stats(B.clk, &cs);
+    CHECKF(ps.state == PTP_SLAVE && ps.leader_uuid[5] == 0x01 && cs.steps == steps0,
+           "after leader loss: state %s leader %02x steps %llu->%llu",
+           ptp_state_name(ps.state), ps.leader_uuid[5], (unsigned long long)steps0, (unsigned long long)cs.steps);
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -505,6 +625,7 @@ int main(void)
     test_cold_start(34.0);
     test_cold_start(-34.0);
     test_no_step_after_lock();
+    test_ptp_leader_pin_and_sticky();
     /* the PRO1's default: the glide at the loop's 5 ppm/s (the phase moves with it), then locked */
     test_acquisition(50.0, 0, 12.0, 30.0, 13.0, 12);
     test_acquisition(-50.0, 0, 12.0, 30.0, 13.0, 12);

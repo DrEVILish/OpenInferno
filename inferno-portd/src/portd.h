@@ -121,6 +121,7 @@ typedef struct port {
     txflow_t tx[NTXF];
     rxflow_t rx[NRXF];
     sub_t    sub[MAX_CH];
+    uint64_t subs_gen;               /* bumped on every subscription or flow-status change */
     uint16_t fc_seq, info_seq;
     int      fc_sock;                /* our flow-control client port */
     uint64_t next_sub_scan, next_ka, next_heartbeat, next_flow_scan, next_save;

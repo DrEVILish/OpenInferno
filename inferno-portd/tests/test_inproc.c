@@ -732,6 +732,75 @@ static void clockmode_trim(void)
     cm_trim = 0;
 }
 
+
+static int parse_subs_gen(const char *status_out, unsigned long long *gen)
+{
+    const char *f = strstr(status_out, "subs_gen=");
+    if (!f) return 0;
+    return sscanf(f + 9, "%llu", gen) == 1;
+}
+
+static void test_ctl_subs(void)
+{
+    TEST("AOIP-04: ctl subs verb lists active RX subscriptions and status exposes subs_gen");
+    if (A.hw) { portd_stop(&A); A.hw->ops->close(A.hw); }
+    if (B.hw) { portd_stop(&B); B.hw->ops->close(B.hw); }
+    W = model_wire_new();
+    port_defaults(&A); port_defaults(&B);
+    A.n = 0; snprintf(A.desk, sizeof(A.desk), "FOH"); A.mac[5] = 0x11;
+    B.n = 1; snprintf(B.desk, sizeof(B.desk), "MON"); B.mac[5] = 0x22; A.lat_mode = B.lat_mode = 3;
+    portd_opts_t oa = { 1, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    portd_opts_t ob = { 1, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&A, mk(0, 1, 0.0, TOD_L), &oa) == 0);
+    CHECK(portd_start(&B, mk(1, 2, 0.0, TOD_L), &ob) == 0);
+    run(5.0);
+
+    char out[16384], ipb[32], want[256];
+    unsigned long long g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0);
+    CHECKF(parse_subs_gen(out, &g0) && g0 == 0, "initial subs_gen missing or non-zero: %s", out);
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0 && !strcmp(out, "ok\n"));
+
+    CHECK(sub_subscribe(&B, 0, "01", "FOH-1") == 0);
+    CHECK(sub_subscribe(&B, 4, "05", "FOH-1") == 0);
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && parse_subs_gen(out, &g1) && g1 > g0);
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "rx=1 txch=01 txdev=FOH-1 txnum=0 status=unresolved ip=0.0.0.0\n") != NULL, "unresolved subs: %s", out);
+    CHECKF(strstr(out, "rx=5 txch=05 txdev=FOH-1 txnum=0 status=unresolved ip=0.0.0.0\n") != NULL, "unresolved subs: %s", out);
+
+    run(10.0);
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && parse_subs_gen(out, &g2) && g2 > g1);
+    ip_str(net_ip(A.net), ipb);
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0);
+    snprintf(want, sizeof(want), "rx=1 txch=01 txdev=FOH-1 txnum=1 status=rx_unicast ip=%s\n", ipb);
+    CHECKF(strstr(out, want) != NULL, "want %s got:\n%s", want, out);
+    snprintf(want, sizeof(want), "rx=5 txch=05 txdev=FOH-1 txnum=5 status=rx_unicast ip=%s\n", ipb);
+    CHECKF(strstr(out, want) != NULL, "want %s got:\n%s", want, out);
+
+    /* idle poll: subs_gen stays steady */
+    run(1.0);
+    unsigned long long g2b = 0;
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && parse_subs_gen(out, &g2b) && g2b == g2);
+
+    /* unsubscribe RX 1: subs_gen moves and rx=1 disappears */
+    sub_unsubscribe(&B, 0);
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0 && parse_subs_gen(out, &g3) && g3 > g2);
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "rx=1 ") == NULL && strstr(out, "rx=5 ") != NULL, "after unsub: %s", out);
+
+    /* channel name with a space ("Kick In" on TX 2) */
+    port_rename_tx(&A, 1, "Kick In");
+    CHECK(sub_subscribe(&B, 1, "Kick In", "FOH-1") == 0);
+    run(10.0);
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0);
+    snprintf(want, sizeof(want), "rx=2 txch=Kick In txdev=FOH-1 txnum=2 status=rx_unicast ip=%s\n", ipb);
+    CHECKF(strstr(out, want) != NULL, "space channel want %s got:\n%s", want, out);
+
+    portd_stop(&A); A.hw->ops->close(A.hw); A.hw = NULL;
+    portd_stop(&B); B.hw->ops->close(B.hw); B.hw = NULL;
+    free(W); W = NULL;
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -875,5 +944,6 @@ int main(void)
     pi9696_48ch();
     clockmode_switch();
     clockmode_trim();
+    test_ctl_subs();
     return t_done("test_inproc");
 }

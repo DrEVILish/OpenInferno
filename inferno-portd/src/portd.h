@@ -92,6 +92,7 @@ typedef struct {
 } sub_t;
 
 typedef struct ptp ptp_t;
+typedef struct relay relay_t;
 typedef struct dclock dclock_t;
 
 typedef struct port {
@@ -115,6 +116,7 @@ typedef struct port {
     /* run time */
     hw_t    *hw;
     net_t   *net;
+    relay_t *relay;
     mdns_t  *mdns;
     int      advertised;
     int      clock_ready;            /* INF_CTRL RX / TX enabled (ptp_clock_ready; no PTP: always) */

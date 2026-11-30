@@ -5,6 +5,7 @@
 #include "clock.h"
 #include "pktq.h"
 #include "ptp.h"
+#include "relay.h"
 #include "regs.h"
 #include "util.h"
 
@@ -51,6 +52,7 @@ int portd_start(port_t *p, hw_t *hw, const portd_opts_t *o)
     }
     if (pktq_init(hw)) return -1;
     p->net = net_new(hw, p->mac);
+    p->relay = relay_new(p->net);
     net_set_ip(p->net, p->cfg_ip, p->cfg_mask, p->cfg_gw);
     p->mdns = mdns_new(p->net);
     port_set_identity(p);
@@ -109,5 +111,6 @@ void portd_stop(port_t *p)
     if (p->ptp) ptp_free(p->ptp);
     if (p->clk) dclock_free(p->clk);
     mdns_free(p->mdns);
+    if (p->relay) { relay_free(p->relay); p->relay = NULL; }
     net_free(p->net);
 }

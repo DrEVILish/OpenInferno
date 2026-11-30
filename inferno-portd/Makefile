@@ -19,7 +19,7 @@ PPCB    ?= build/ppc
 MUSL_CC ?=
 AMU_QEMU ?= qemu-ppc -r 2.6.29 -cpu e300c3
 AMU_CHECK ?=
-SRCS    := util.c hw_devmem.c hw_spi.c fpga_model.c pktq.c net.c mdns.c port.c arc.c flows_tx.c subscriber.c info.c settings.c \
+SRCS    := util.c hw_devmem.c hw_spi.c fpga_model.c pktq.c net.c relay.c mdns.c port.c arc.c flows_tx.c subscriber.c info.c settings.c \
            ptp.c clock.c ctl.c daemon.c
 OBJS_H  := $(SRCS:%.c=build/host/%.o)
 OBJS_P  := $(SRCS:%.c=$(PPCB)/%.o)

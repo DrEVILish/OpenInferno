@@ -1,3 +1,7 @@
+#include "../src/relay.h"
+#include <errno.h>
+#include <sys/socket.h>
+#include <unistd.h>
 /* Incoming IPv4 bounds and UDP checksum regressions. Licence: GPL-3.0-or-later. */
 #include "test.h"
 #include "../src/fpga_model.h"
@@ -21,6 +25,171 @@ static void ipv4(uint8_t *f, int size, uint8_t proto)
     f[22] = 64; f[23] = proto;
     put32(f + 26, IP4(192, 168, 1, 3)); put32(f + 30, IP4(192, 168, 1, 2));
     put16(f + 24, inet_csum(f + 14, 20, 0));
+}
+
+
+static int build_ip_tcp(uint8_t *ip, uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport, const char *pay)
+{
+    int plen = (int)strlen(pay);
+    int tot = 20 + 20 + plen;
+    memset(ip, 0, (size_t)tot);
+    ip[0] = 0x45; put16(ip + 2, (uint16_t)tot); ip[8] = 64; ip[9] = 6;
+    put32(ip + 12, sip); put32(ip + 16, dip);
+    put16(ip + 10, inet_csum(ip, 20, 0));
+    uint8_t *t = ip + 20;
+    put16(t, sport); put16(t + 2, dport); t[12] = 0x50; t[13] = 0x02; /* SYN */
+    memcpy(t + 20, pay, (size_t)plen);
+    return tot;
+}
+
+static int build_ip_udp(uint8_t *ip, uint32_t sip, uint32_t dip, uint16_t sport, uint16_t dport, const char *pay)
+{
+    int plen = (int)strlen(pay);
+    int ulen = 8 + plen;
+    int tot = 20 + ulen;
+    memset(ip, 0, (size_t)tot);
+    ip[0] = 0x45; put16(ip + 2, (uint16_t)tot); ip[8] = 64; ip[9] = 17;
+    put32(ip + 12, sip); put32(ip + 16, dip);
+    put16(ip + 10, inet_csum(ip, 20, 0));
+    uint8_t *u = ip + 20;
+    put16(u, sport); put16(u + 2, dport); put16(u + 4, (uint16_t)ulen);
+    memcpy(u + 8, pay, (size_t)plen);
+    return tot;
+}
+
+static void inject_eth_ip(net_t *n, const uint8_t *ip, int iplen)
+{
+    uint8_t f[1514];
+    memset(f, 0, 14);
+    f[12] = 0x08; f[13] = 0x00;
+    memcpy(f + 14, ip, (size_t)iplen);
+    stamp_t ts = { 0 };
+    net_input(n, f, 14 + iplen, &ts);
+}
+
+static void test_relay(void)
+{
+    uint8_t mac[6] = { 2, 0, 0, 0, 0, 2 };
+    model_cfg_t mc = { 0 };
+    mc.id = 2; mc.port_base = 0x1000; mc.clock_base = 0x1000; mc.dclk_base = 0xffffffff; mc.cs2k_base = 0xffffffff; mc.phy_fd = -1;
+    hw_t *h = model_open(&mc);
+    net_t *n = net_new(h, mac);
+    uint32_t myip = IP4(10, 0, 0, 1), peerip = IP4(10, 0, 0, 2), mgrp = IP4(224, 0, 0, 232);
+    net_set_ip(n, myip, IP4(255, 255, 255, 0), 0);
+    received = 0;
+    CHECK(net_udp_bind(n, 4440, on_udp, NULL) == 4440);
+    CHECK(net_udp_bind(n, 9999, on_udp, NULL) == 9999);
+    relay_t *r = relay_new(n);
+    relay_stats_t st;
+
+    TEST("relay: fail-closed when closed, and reserved portd ports / multicast groups refused at claim time");
+    CHECK(relay_claim_tcp(r, 50000, 50999) == -1);   /* closed */
+    int peer = relay_open_pair(r);
+    CHECK(peer >= 0);
+    CHECK(relay_open_pair(r) == -1);                 /* already open */
+    static const uint16_t reserved[] = { 0, 319, 320, 4440, 4455, 5353, 8700, 8702, 8708, 8800, 9999 };
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++)
+        CHECKF(relay_claim_udp(r, reserved[i]) == -1, "reserved/bound udp %u must be refused", reserved[i]);
+    CHECK(relay_claim_tcp(r, 80, 90) == -1);
+    CHECK(relay_claim_tcp(r, 50010, 50000) == -1);
+    CHECK(relay_join(r, IP4(224, 0, 0, 251)) == -1);  /* mDNS */
+    CHECK(relay_join(r, IP4(224, 0, 1, 129)) == -1);  /* PTP */
+    CHECK(relay_join(r, IP4(239, 255, 1, 1)) == -1);  /* AoIP media */
+    CHECK(relay_join(r, peerip) == -1);               /* unicast */
+
+    TEST("relay: fail-closed denial on unclaimed RX and unclaimed/spoofed/ICMP TX");
+    uint8_t pkt[256], rxbuf[1500];
+    int l = build_ip_tcp(pkt, peerip, myip, 49280, 50010, "hi");
+    inject_eth_ip(n, pkt, l);
+    l = build_ip_udp(pkt, peerip, myip, 8705, 8705, "mbc");
+    inject_eth_ip(n, pkt, l);
+    relay_poll(r, 1000000000ull);
+    CHECK(recv(peer, rxbuf, sizeof(rxbuf), MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    /* unclaimed TCP TX, unclaimed UDP TX, spoofed SIP TX, ICMP TX: all denied */
+    l = build_ip_tcp(pkt, myip, peerip, 50010, 49280, "t1");
+    CHECK(send(peer, pkt, (size_t)l, 0) == l);
+    l = build_ip_udp(pkt, myip, peerip, 8705, 8705, "u1");
+    CHECK(send(peer, pkt, (size_t)l, 0) == l);
+    l = build_ip_tcp(pkt, IP4(10, 0, 0, 99), peerip, 50010, 49280, "spoof");
+    CHECK(send(peer, pkt, (size_t)l, 0) == l);
+    uint8_t icmp[28]; memset(icmp, 0, sizeof(icmp));
+    icmp[0] = 0x45; put16(icmp + 2, 28); icmp[8] = 64; icmp[9] = 1;
+    put32(icmp + 12, myip); put32(icmp + 16, peerip);
+    put16(icmp + 10, inet_csum(icmp, 20, 0));
+    CHECK(send(peer, icmp, sizeof(icmp), 0) == (ssize_t)sizeof(icmp));
+    relay_poll(r, 2000000000ull);
+    relay_get_stats(r, &st);
+    CHECKF(st.tx_denied == 4 && st.tx_pkts == 0 && st.rx_pkts == 0,
+           "denied=%llu tx=%llu rx=%llu", (unsigned long long)st.tx_denied,
+           (unsigned long long)st.tx_pkts, (unsigned long long)st.rx_pkts);
+
+    TEST("relay: claimed TCP, UDP and multicast round-trip; portd-bound UDP never leaked to relay");
+    CHECK(relay_claim_tcp(r, 50000, 50999) == 0);
+    CHECK(relay_claim_udp(r, 8705) == 0);
+    CHECK(relay_join(r, mgrp) == 0);
+    /* claimed TCP RX */
+    l = build_ip_tcp(pkt, peerip, myip, 49280, 50010, "scp");
+    inject_eth_ip(n, pkt, l);
+    /* out-of-range TCP RX (51000) must NOT be forwarded */
+    int l2 = build_ip_tcp(pkt, peerip, myip, 49280, 51000, "nope");
+    inject_eth_ip(n, pkt, l2);
+    /* claimed multicast UDP RX */
+    int l3 = build_ip_udp(pkt, peerip, mgrp, 8705, 8705, "mbc");
+    inject_eth_ip(n, pkt, l3);
+    /* portd-bound ARC UDP 4440 goes to portd only, never relay */
+    int l4 = build_ip_udp(pkt, peerip, myip, 12345, 4440, "abc");
+    inject_eth_ip(n, pkt, l4);
+    CHECK(received == 1);
+    relay_poll(r, 3000000000ull);
+    ssize_t rn = recv(peer, rxbuf, sizeof(rxbuf), MSG_DONTWAIT);
+    CHECKF(rn == l && rxbuf[9] == 6 && get16(rxbuf + 22) == 50010, "tcp rx rn=%zd", rn);
+    rn = recv(peer, rxbuf, sizeof(rxbuf), MSG_DONTWAIT);
+    CHECKF(rn == l3 && rxbuf[9] == 17 && get16(rxbuf + 22) == 8705, "udp mcast rx rn=%zd", rn);
+    CHECK(recv(peer, rxbuf, sizeof(rxbuf), MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    /* claimed TCP + UDP multicast TX accepted; unclaimed UDP 8706 denied */
+    l = build_ip_tcp(pkt, myip, peerip, 50010, 49280, "tx1");
+    CHECK(send(peer, pkt, (size_t)l, 0) == l);
+    l = build_ip_udp(pkt, myip, mgrp, 8705, 8705, "tx2");
+    CHECK(send(peer, pkt, (size_t)l, 0) == l);
+    l = build_ip_udp(pkt, myip, peerip, 8706, 8706, "bad");
+    CHECK(send(peer, pkt, (size_t)l, 0) == l);
+    relay_poll(r, 4000000000ull);
+    relay_get_stats(r, &st);
+    CHECKF(st.rx_pkts == 2 && st.tx_pkts == 2 && st.tx_denied == 5,
+           "rx=%llu tx=%llu denied=%llu", (unsigned long long)st.rx_pkts,
+           (unsigned long long)st.tx_pkts, (unsigned long long)st.tx_denied);
+
+    TEST("relay: bounded 64-packet RX queue drops overflow without stalling");
+    l = build_ip_tcp(pkt, peerip, myip, 49280, 50020, "q");
+    for (int i = 0; i < RELAY_MAX_Q + 6; i++) inject_eth_ip(n, pkt, l);
+    relay_get_stats(r, &st);
+    CHECKF(st.rx_drops == 6, "rx_drops=%llu (want 6)", (unsigned long long)st.rx_drops);
+    relay_poll(r, 5000000000ull);
+    for (int i = 0; i < RELAY_MAX_Q; i++) CHECK(recv(peer, rxbuf, sizeof(rxbuf), MSG_DONTWAIT) == l);
+
+    TEST("relay: socketpair disconnect clears all claims and allows clean reopen");
+    close(peer);
+    relay_poll(r, 6000000000ull);
+    relay_get_stats(r, &st);
+    CHECKF(!st.open && st.tcp_lo == 0 && st.nudp == 0 && st.ngrp == 0,
+           "after disconnect: open=%d tcp_lo=%u nudp=%d ngrp=%d", st.open, st.tcp_lo, st.nudp, st.ngrp);
+
+    TEST("relay: port F down (!net_ready) closes relay fail-closed; peer sees EOF");
+    peer = relay_open_pair(r);
+    CHECK(peer >= 0 && relay_claim_tcp(r, 50000, 50999) == 0);
+    net_set_ip(n, 0, 0, 0);
+    relay_poll(r, 7000000000ull);
+    relay_get_stats(r, &st);
+    CHECK(!st.open && st.tcp_lo == 0);
+    CHECK(recv(peer, rxbuf, sizeof(rxbuf), MSG_DONTWAIT) == 0);   /* EOF */
+    close(peer);
+    CHECK(relay_open_pair(r) == -1);   /* refused while port F down */
+
+    relay_free(r);
+    net_free(n);
+    h->ops->close(h);
 }
 
 int main(void)
@@ -81,5 +250,6 @@ int main(void)
     put16(f + 24, 0); put16(f + 24, inet_csum(f + 14, 24, 0));
     net_input(n, f, 49, &ts); CHECK(received == 3);
     net_free(n); h->ops->close(h);
+    test_relay();
     return t_done("test_net");
 }

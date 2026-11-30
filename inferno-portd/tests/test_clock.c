@@ -492,6 +492,67 @@ static void test_no_step_after_lock(void)
     teardown();
 }
 
+/* CLK-03: B's real Delay_Resp is held back on the wire and a copy with t4 moved by shift_ns is sent in its place: a
+ * spoof that matches B's req_seq and the leader's uuid */
+static uint8_t dresp_cap[60];
+static int dresp_arm, dresp_got;
+static int hold_dresp(const uint8_t *f, int len)
+{
+    if (!dresp_arm || len < 42 + 60 || !drop_dresp(f, len)) return 0;
+    memcpy(dresp_cap, f + 42, 60);
+    dresp_arm = 0;
+    dresp_got = 1;
+    return 1;
+}
+
+static void spoof_dresp(int64_t shift_ns, ptp_stats_t *before, ptp_stats_t *after, char *log, size_t lsz)
+{
+    dresp_arm = 1; dresp_got = 0;
+    model_wire_drop(W, hold_dresp);
+    for (int i = 0; i < 3000 && !dresp_got; i++) run(0.001);
+    model_wire_drop(W, NULL);
+    CHECK(dresp_got);
+    ptp_get_stats(B.ptp, before);
+    int64_t t4 = (int64_t)get32(dresp_cap + 40) * 1000000000LL + get32(dresp_cap + 44) + shift_ns;
+    put32(dresp_cap + 40, (uint32_t)(t4 / 1000000000LL));
+    put32(dresp_cap + 44, (uint32_t)(t4 % 1000000000LL));
+    clk_log_begin();
+    net_udp_send(A.net, PTP1_GENERAL, PTP1_GROUP, PTP1_GENERAL, dresp_cap, 60, NULL);
+    run(0.01);
+    clk_log_end(log, lsz);
+    ptp_get_stats(B.ptp, after);
+}
+
+static void test_delay_resp_bound(void)
+{
+    char log[8192];
+    ptp_stats_t s0, s1;
+    setup(0, -2);
+    settle();
+
+    TEST("CLK-03: spoofed Delay_Resp (matching req_seq) with t4 = t3 + 19 ms: delay_ns unchanged, refused and logged");
+    spoof_dresp(19000000LL, &s0, &s1, log, sizeof(log));
+    CHECKF(s0.delay_ns > 0 && s1.delay_ns == s0.delay_ns, "delay_ns %.0f -> %.0f", s0.delay_ns, s1.delay_ns);
+    CHECKF(strstr(log, "Delay_Resp") != NULL && strstr(log, "refused") != NULL, "log: %s", log);
+
+    run(11.0);   /* past the 10 s log rate limit */
+    TEST("CLK-03: spoofed Delay_Resp giving a negative delay (t4 1 ms early): delay_ns unchanged, refused and logged");
+    spoof_dresp(-1000000LL, &s0, &s1, log, sizeof(log));
+    CHECKF(s1.delay_ns == s0.delay_ns, "delay_ns %.0f -> %.0f", s0.delay_ns, s1.delay_ns);
+    CHECKF(strstr(log, "Delay_Resp") != NULL && strstr(log, "refused") != NULL, "log: %s", log);
+
+    TEST("CLK-03: the leader's real Delay_Resps are still taken afterwards");
+    run(5.0);
+    ptp_stats_t s2;
+    dclock_stats_t c;
+    ptp_get_stats(B.ptp, &s2);
+    dclock_get_stats(B.clk, &c);
+    CHECKF(s2.dresp_rx > s1.dresp_rx && fabs(s2.delay_ns - s0.delay_ns) < 1000.0 && c.locked,
+           "dresp_rx %llu -> %llu delay %.0f -> %.0f locked %d", (unsigned long long)s1.dresp_rx,
+           (unsigned long long)s2.dresp_rx, s0.delay_ns, s2.delay_ns, c.locked);
+    teardown();
+}
+
 
 /* send a synthetic PTPv1 Sync from a competing leader with stratum=0, preferred=1, uuid=00:00:00:00:00:01 via sender->net */
 static void send_competing_sync(port_t *sender, uint16_t seq, uint32_t sec, uint32_t ns)
@@ -625,6 +686,7 @@ int main(void)
     test_cold_start(34.0);
     test_cold_start(-34.0);
     test_no_step_after_lock();
+    test_delay_resp_bound();
     test_ptp_leader_pin_and_sticky();
     /* the PRO1's default: the glide at the loop's 5 ppm/s (the phase moves with it), then locked */
     test_acquisition(50.0, 0, 12.0, 30.0, 13.0, 12);

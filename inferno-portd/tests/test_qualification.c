@@ -74,7 +74,7 @@ static void qualify(int k)
         sub_subscribe(&B,c,ch,"FOH-1"); sub_subscribe(&A,c,ch,"MON-2");
     }
     double first=-1, prev=0, maxrate=0, sumreg=0, sumtarget=0, lastavg=0, lastcommandavg=0;
-    uint64_t start=vt, change_t=vt, steps=0, leak=0;
+    uint64_t start=vt, change_t=vt, steps=0, steps_at_lock=0, leak=0;
     int oldlocked=0, played=0, muted=0, resumed=0;
     double history[1001]={0}; int lockhistory[1001]={0};
     double errors[1000]={0}, rollerror=0;
@@ -117,7 +117,7 @@ static void qualify(int k)
         }
         if(s.steps!=steps) CHECKF(!enables(&B) && !s.locked,"step case %d t %.3f oldlocked %d newlocked %d gate %d",k,sec,oldlocked,s.locked,enables(&B));
         steps=s.steps; oldlocked=s.locked;
-        if(enables(&B) && first<0) first=(vt-start)*1e-9;
+        if(enables(&B) && first<0) { first=(vt-start)*1e-9; steps_at_lock=steps; }
         if(!on && !enables(&B)) leak += after.rx_media-before.rx_media + after.tx_media-before.tx_media;
         if(on && after.pat_ok>before.pat_ok && after.tx_media>before.tx_media) {
             played=1; if(muted) resumed=1;
@@ -150,9 +150,13 @@ static void qualify(int k)
     printf("production case %d first-ready %.3f max ppb/s %.6f steps %llu played %d mute/resume %d/%d leak %llu\n",
            k,first,maxrate,(unsigned long long)steps,played,muted,resumed,(unsigned long long)leak);
     CHECK(first>0 && first<60); CHECK(played); CHECK(leak==0);
-    if(k==8 || k==9 || k==10 || k==12) CHECK(muted && resumed);
-    if(k==12) { ptp_stats_t end; ptp_get_stats(B.ptp,&end); CHECK(end.leader_uuid[5]==0x33); }
-    CHECK(enables(&B)==3);
+    CHECK(steps==steps_at_lock);
+    if(k==8) { CHECK(muted && !resumed); CHECK(dclock_mode(B.clk)==DCLK_HOLDOVER); }
+    else {
+        if(k==9 || k==10 || k==12) CHECK(muted && resumed);
+        if(k==12) { ptp_stats_t end; ptp_get_stats(B.ptp,&end); CHECK(end.leader_uuid[5]==0x33); }
+        CHECK(enables(&B)==3);
+    }
 }
 
 /* Independent edge checks use the production servo API, never force ready. */

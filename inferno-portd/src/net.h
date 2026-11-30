@@ -34,6 +34,7 @@ const uint8_t *net_mac(const net_t *n);
 
 /* port 0 = a free ephemeral port; returns the port or -1 */
 int    net_udp_bind(net_t *n, uint16_t port, udp_cb cb, void *ctx);
+int    net_udp_is_bound(const net_t *n, uint16_t port);
 void   net_udp_unbind(net_t *n, uint16_t port);
 int    net_udp_send(net_t *n, uint16_t sport, uint32_t dip, uint16_t dport, const void *d, int len, const txopt_t *o);
 /* the MAC of an address (multicast mapped, unicast from ARP): 1 = known; 0 = asked (an ARP request went out) */
@@ -41,6 +42,8 @@ int    net_mac_of(net_t *n, uint32_t ip, uint8_t mac[6]);
 void   net_join(net_t *n, uint32_t group);
 void   net_leave(net_t *n, uint32_t group);
 void   net_set_txstamp_cb(net_t *n, txstamp_cb cb, void *ctx);
+int    net_ip_send_raw(net_t *n, uint32_t dip, const uint8_t *ip_pkt, int len);
+void   net_set_relay(net_t *n, void (*rx_cb)(void *ctx, const uint8_t *ip, int len), void *ctx);
 
 void   net_input(net_t *n, const uint8_t *f, int len, const stamp_t *ts);
 void   net_poll(net_t *n);                 /* drains the RX queue and the TX stamps */

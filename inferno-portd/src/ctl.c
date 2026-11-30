@@ -16,6 +16,7 @@
 #include "clock.h"
 #include "fpga_model.h"
 #include "ptp.h"
+#include "relay.h"
 #include "regs.h"
 #include "util.h"
 
@@ -106,6 +107,13 @@ static void status(port_t *p, char *o, size_t sz)
          (unsigned long long)ns.drops);
     if (p->hw->stamp_known) outf(o, sz, "stamp_corr=%+d/%+d\n", (int)p->hw->rx_stamp_ns, (int)p->hw->tx_stamp_ns);
     else outf(o, sz, "stamp_corr=unknown\n");
+    if (p->relay) {
+        relay_stats_t rs;
+        relay_get_stats(p->relay, &rs);
+        outf(o, sz, "relay=%s\nrelay_rx=%llu\nrelay_tx=%llu\nrelay_rx_drops=%llu\nrelay_tx_denied=%llu\n",
+             rs.open ? "open" : "closed", (unsigned long long)rs.rx_pkts, (unsigned long long)rs.tx_pkts,
+             (unsigned long long)rs.rx_drops, (unsigned long long)rs.tx_denied);
+    }
     outf(o, sz, "loop_gap_max_us=%llu\n", (unsigned long long)(p->tick_gap_max / 1000));
 }
 
@@ -153,6 +161,51 @@ int ctl_exec(port_t *p, const char *line, char *out, size_t sz)
     if (n < 1) { outf(out, sz, "err empty\n"); return -1; }
     if (!strcmp(cmd, "status")) { status(p, out, sz); outf(out, sz, "ok\n"); return 0; }
     if (!strcmp(cmd, "subs")) { subs_list(p, out, sz); outf(out, sz, "ok\n"); return 0; }
+    if (!strcmp(cmd, "relay")) {
+        if (!p->relay) { outf(out, sz, "err no relay\n"); return -1; }
+        char c1[32] = "", c2[32] = "", c3[64] = "", c4[64] = "";
+        int rn = sscanf(line, "%*s %31s %31s %63s %63s", c1, c2, c3, c4);
+        if (rn >= 1 && !strcmp(c1, "close")) { relay_close(p->relay); outf(out, sz, "ok\n"); return 0; }
+        if (rn >= 4 && !strcmp(c1, "claim") && !strcmp(c2, "tcp-ephemeral")) {
+            char *e1, *e2; long lo = strtol(c3, &e1, 10), hi = strtol(c4, &e2, 10);
+            if (*e1 || *e2 || lo < 0 || hi > 65535 || relay_claim_tcp(p->relay, (uint16_t)lo, (uint16_t)hi)) {
+                outf(out, sz, "err relay claim refused\n"); return -1;
+            }
+            outf(out, sz, "ok\n"); return 0;
+        }
+        if (rn >= 2 && !strcmp(c1, "unclaim") && !strcmp(c2, "tcp-ephemeral")) {
+            relay_unclaim_tcp(p->relay); outf(out, sz, "ok\n"); return 0;
+        }
+        if (rn >= 3 && !strcmp(c1, "claim") && !strcmp(c2, "udp")) {
+            char *e1; long pt = strtol(c3, &e1, 10);
+            if (*e1 || pt < 0 || pt > 65535 || relay_claim_udp(p->relay, (uint16_t)pt)) {
+                outf(out, sz, "err relay claim refused\n"); return -1;
+            }
+            outf(out, sz, "ok\n"); return 0;
+        }
+        if (rn >= 3 && !strcmp(c1, "unclaim") && !strcmp(c2, "udp")) {
+            char *e1; long pt = strtol(c3, &e1, 10);
+            if (*e1 || pt < 0 || pt > 65535 || relay_unclaim_udp(p->relay, (uint16_t)pt)) {
+                outf(out, sz, "err relay unclaim failed\n"); return -1;
+            }
+            outf(out, sz, "ok\n"); return 0;
+        }
+        if (rn >= 2 && !strcmp(c1, "join")) {
+            uint32_t grp = 0;
+            if (parse_ip(c2, &grp) || relay_join(p->relay, grp)) {
+                outf(out, sz, "err relay join refused\n"); return -1;
+            }
+            outf(out, sz, "ok\n"); return 0;
+        }
+        if (rn >= 2 && !strcmp(c1, "leave")) {
+            uint32_t grp = 0;
+            if (parse_ip(c2, &grp) || relay_leave(p->relay, grp)) {
+                outf(out, sz, "err relay leave failed\n"); return -1;
+            }
+            outf(out, sz, "ok\n"); return 0;
+        }
+        outf(out, sz, "err bad relay command\n"); return -1;
+    }
     if (!strcmp(cmd, "colsrc") && n >= 2) {
         /* model only: which transmitter column column k plays */
         int k = atoi(a) - 1, id, col;
@@ -267,6 +320,29 @@ static int ctl_flush(struct ctl_client *k)
     return 1;
 }
 
+/* send "ok\n" with one attached fd via SCM_RIGHTS; returns 0 on success, -1 on failure */
+static int send_fd_ok(int cfd, int pass_fd)
+{
+    char ok[3] = { 'o', 'k', '\n' };
+    struct iovec iov = { ok, sizeof(ok) };
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = u.buf;
+    mh.msg_controllen = sizeof(u.buf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+    ssize_t n;
+    do { n = sendmsg(cfd, &mh, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof(ok) ? 0 : -1;
+}
+
 int ctl_poll(ctl_t *c, port_t *p)
 {
     int quit = 0;
@@ -297,8 +373,24 @@ int ctl_poll(ctl_t *c, port_t *p)
         while ((nl = strchr(k->buf, '\n'))) {
             *nl = 0;
             if (nl > k->buf && nl[-1] == '\r') nl[-1] = 0;
-            k->quit = ctl_exec(p, k->buf, k->out, sizeof(k->out)) == 1;
-            k->out_len = (int)strlen(k->out);
+            char r1[16] = "", r2[16] = "";
+            if (sscanf(k->buf, "%15s %15s", r1, r2) == 2 && !strcmp(r1, "relay") && !strcmp(r2, "open")) {
+                int peer = p->relay ? relay_open_pair(p->relay) : -1;
+                if (peer >= 0) {
+                    int ok = send_fd_ok(k->fd, peer);
+                    close(peer);
+                    if (ok != 0) { relay_close(p->relay); close(k->fd); k->fd = -1; break; }
+                    k->out_len = 0;
+                    int used = (int)(nl + 1 - k->buf);
+                    memmove(k->buf, nl + 1, (size_t)(k->n - used) + 1); k->n -= used;
+                    continue;
+                }
+                snprintf(k->out, sizeof(k->out), "err relay unavailable\n");
+                k->out_len = (int)strlen(k->out);
+            } else {
+                k->quit = ctl_exec(p, k->buf, k->out, sizeof(k->out)) == 1;
+                k->out_len = (int)strlen(k->out);
+            }
             int used = (int)(nl + 1 - k->buf);
             memmove(k->buf, nl + 1, (size_t)(k->n - used) + 1); k->n -= used;
             sent = ctl_flush(k);

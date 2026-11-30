@@ -211,15 +211,32 @@ static const char *cstr(const uint8_t *c, int clen, uint16_t off, char *buf, siz
     return str_at(c, (size_t)clen, (size_t)(off - RR_HDR), buf, sz);
 }
 
+/* an unsupported request (arc_server.rs / cmc_server.rs, dev d115ce5): a header-only reply with code 0x30, so the
+ * reply is never larger than the request. Not to a request whose opcode2 is already 0x30: two ports would bounce those
+ * replies between them forever. The log is at most one line per second for ARC and one for CMC (any peer can send these). */
+static int refuse_unsupported(const char *srv, uint64_t *last_log, const uint8_t *req, int len, uint8_t *out, int max)
+{
+    uint16_t op2 = get16(req + 8);
+    uint64_t now = g_now();
+    if (!*last_log || now - *last_log >= 1000000000ull) {
+        char hx[200];
+        hexdump_str(req + RR_HDR, (size_t)MIN(len - RR_HDR, 90), hx, sizeof(hx));
+        LOGW("%s: unsupported %s 0x%04x, content %s", srv, op2 ? "opcode2" : "opcode", op2 ? op2 : get16(req + 6), hx);
+        *last_log = now;
+    }
+    return op2 == 0x30 ? 0 : respond(req, 0x30, NULL, 0, out, max);
+}
+
 int arc_handle(port_t *p, const uint8_t *req, int len, uint8_t *out, int max)
 {
+    static uint64_t last_log;
     if (len < RR_HDR) return 0;
     int tl = get16(req + 2);
     if (tl >= RR_HDR && tl < len) len = tl;
     const uint8_t *c = req + RR_HDR;
     int clen = len - RR_HDR;
     uint16_t op = get16(req + 6);
-    if (get16(req + 8) != 0) { LOGD("ARC: opcode2 0x%04x", get16(req + 8)); return 0; }
+    if (get16(req + 8) != 0) return refuse_unsupported("ARC", &last_log, req, len, out, max);
     bbuf_t *b = malloc(sizeof(bbuf_t));
     int r = 0;
     chctx_t cx = { 0, 0 };
@@ -407,12 +424,7 @@ int arc_handle(port_t *p, const uint8_t *req, int len, uint8_t *out, int max)
         r = respond(req, any ? 1 : 0xFFFF, NULL, 0, out, max);
         break;
     }
-    default: {
-        char hx[200];
-        hexdump_str(c, (size_t)MIN(clen, 90), hx, sizeof(hx));
-        LOGD("ARC: unknown opcode 0x%04x content %s", op, hx);
-        break;
-    }
+    default: r = refuse_unsupported("ARC", &last_log, req, len, out, max); break;
     }
     free(b);
     return r;
@@ -433,8 +445,9 @@ void arc_init(port_t *p) { net_udp_bind(p->net, ARC_PORT, on_arc, p); }
 /* ---- CMC (UDP 8800, cmc_server.rs / proto_cmc.rs) */
 int cmc_handle(port_t *p, const uint8_t *req, int len, uint8_t *out, int max)
 {
-    if (len < RR_HDR || get16(req + 8) != 0) return 0;
-    if (get16(req + 6) != 0x1001) { LOGD("CMC: unknown opcode 0x%04x", get16(req + 6)); return 0; }
+    static uint64_t last_log;
+    if (len < RR_HDR) return 0;
+    if (get16(req + 8) != 0 || get16(req + 6) != 0x1001) return refuse_unsupported("CMC", &last_log, req, len, out, max);
     uint8_t a[24];
     put16(a, p->pid);
     memcpy(a + 2, p->devid, 8);

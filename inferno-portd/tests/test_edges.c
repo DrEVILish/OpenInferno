@@ -707,6 +707,54 @@ static void test_arc_tx_flow_labels(void)
     CHECKF(n == 12 && !memcmp(r, want, 12), "%d bytes, code %04x", n, n >= RR_HDR ? get16(r + 8) : 0);
     teardown();
 }
+/* a request with opcode op, opcode2 op2 and clen zero bytes of content, to ARC (cmc = 0) or CMC (cmc = 1) */
+static int unk_req(int cmc, uint16_t op, uint16_t op2, int clen, uint8_t *r, int max)
+{
+    uint8_t q[600], c[256] = { 0 };
+    int n = rr_make(q, 0x27ff, 0x1234, op, op2, c, clen);
+    return cmc ? cmc_handle(&p, q, n, r, max) : arc_handle(&p, q, n, r, max);
+}
+static int count_of(const char *s, const char *w)
+{
+    int n = 0;
+    for (const char *x = s; (x = strstr(x, w)) != NULL; x++) n++;
+    return n;
+}
+static void test_unknown_opcode(void)
+{
+    setup();
+    uint8_t r[1500], q[64]; char log[4096];
+    for (int cmc = 0; cmc < 2; cmc++) {
+        const char *srv = cmc ? "CMC" : "ARC";
+        char t[160];
+        snprintf(t, sizeof(t), "%s op 0x9999 (with 200 content bytes): a header-only reply, code 0x30", srv);
+        TEST(t);
+        int n = unk_req(cmc, 0x9999, 0, 200, r, sizeof(r));
+        CHECKF(n == RR_HDR && get16(r) == 0x27ff && get16(r + 2) == RR_HDR && get16(r + 4) == 0x1234 && get16(r + 6) == 0x9999
+               && get16(r + 8) == 0x30, "%s: %d bytes, code %04x", srv, n, n >= RR_HDR ? get16(r + 8) : 0);
+        snprintf(t, sizeof(t), "%s opcode2 5 on a known opcode: header-only, code 0x30; opcode2 0x30 (an error reply) gets none", srv);
+        TEST(t);
+        n = unk_req(cmc, cmc ? 0x1001 : 0x1000, 5, 0, r, sizeof(r));
+        CHECKF(n == RR_HDR && get16(r + 8) == 0x30, "%s: %d bytes, code %04x", srv, n, n >= RR_HDR ? get16(r + 8) : 0);
+        CHECK(unk_req(cmc, 0x9999, 0x30, 0, r, sizeof(r)) == 0);   /* two ports never bounce 0x30 replies */
+        snprintf(t, sizeof(t), "%s: a packet shorter than a header gets no reply; the unknown-opcode log is rate-limited", srv);
+        TEST(t);
+        n = rr_make(q, 0x27ff, 0x1234, 0x9999, 0, NULL, 0);
+        CHECK((cmc ? cmc_handle(&p, q, RR_HDR - 1, r, sizeof(r)) : arc_handle(&p, q, RR_HDR - 1, r, sizeof(r))) == 0);
+        now += 2000000000ull;   /* past the lines of the requests above */
+        log_begin();
+        for (int i = 0; i < 5; i++) unk_req(cmc, 0x9999, 0, 4, r, sizeof(r));
+        log_end(log, sizeof(log));
+        CHECKF(count_of(log, "opcode 0x9999") == 1, "%s log: %s", srv, log);
+        now += 2000000000ull;
+        log_begin(); unk_req(cmc, 0x9999, 0, 4, r, sizeof(r)); log_end(log, sizeof(log));
+        CHECKF(count_of(log, "opcode 0x9999") == 1, "%s log after 2 s: %s", srv, log);
+    }
+    TEST("CMC 0x1001 and ARC 0x1000 still answer as before");
+    CHECK(unk_req(1, 0x1001, 0, 0, r, sizeof(r)) == RR_HDR + 22 && get16(r + 8) == 1);
+    CHECK(unk_req(0, 0x1000, 0, 0, r, sizeof(r)) == RR_HDR + 34 && get16(r + 8) == 1);
+    teardown();
+}
 static void test_small_builds(void)
 {
     uint8_t r[1500]; int code;
@@ -826,5 +874,6 @@ int main(void)
     test_bulk_unsubscribe();
     test_mcast_format_bounds();
     test_arc_tx_flow_labels();
+    test_unknown_opcode();
     return t_done("test_edges");
 }

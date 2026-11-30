@@ -39,6 +39,8 @@ struct net {
     int      txq_head, txq_n, budget;
     txstamp_cb tscb;
     void    *tsctx;
+    void   (*relay_rx)(void *ctx, const uint8_t *ip, int len);
+    void    *relay_ctx;
     net_stats_t st;
 };
 
@@ -244,6 +246,43 @@ static int ip_send(net_t *n, uint32_t dip, uint8_t proto, const uint8_t *opt, in
     return -1;
 }
 
+int net_ip_send_raw(net_t *n, uint32_t dip, const uint8_t *ip_pkt, int len)
+{
+    if (!n->ready || len < 20 || len > 1500) return -1;
+    uint8_t f[1514];
+    memcpy(f + 6, n->mac, 6); f[12] = 0x08; f[13] = 0x00;
+    memcpy(f + 14, ip_pkt, (size_t)len);
+    int flen = 14 + len;
+    uint8_t mac[6];
+    if (net_mac_of(n, dip, mac)) {
+        memcpy(f, mac, 6);
+        return raw_send(n, f, flen, NULL);
+    }
+    uint32_t nh = nexthop(n, dip);
+    for (int i = 0; i < NPEND; i++)
+        if (!n->pend[i].len) {
+            memcpy(n->pend[i].f, f, (size_t)flen);
+            n->pend[i].len = flen; n->pend[i].nexthop = nh; n->pend[i].since = g_now();
+            memset(&n->pend[i].o, 0, sizeof(txopt_t));
+            return 0;
+        }
+    n->st.drops++;
+    return -1;
+}
+
+void net_set_relay(net_t *n, void (*rx_cb)(void *ctx, const uint8_t *ip, int len), void *ctx)
+{
+    n->relay_rx = rx_cb;
+    n->relay_ctx = ctx;
+}
+
+int net_udp_is_bound(const net_t *n, uint16_t port)
+{
+    for (int i = 0; i < NSOCK; i++)
+        if (n->s[i].cb && n->s[i].port == port) return 1;
+    return 0;
+}
+
 int net_udp_send(net_t *n, uint16_t sport, uint32_t dip, uint16_t dport, const void *d, int len, const txopt_t *o)
 {
     uint8_t u[1480];
@@ -312,18 +351,20 @@ void net_leave(net_t *n, uint32_t group)
         }
 }
 
-static void udp_input(net_t *n, uint32_t sip, uint32_t dip, const uint8_t *u, int len, const stamp_t *ts)
+/* returns 1 if consumed by a bound portd socket or malformed, 0 if valid & unclaimed */
+static int udp_input(net_t *n, uint32_t sip, uint32_t dip, const uint8_t *u, int len, const stamp_t *ts)
 {
-    if (len < 8) return;
+    if (len < 8) return 1;
     uint16_t sport = get16(u), dport = get16(u + 2), ulen = get16(u + 4);
-    if (ulen < 8 || ulen > len) return;
+    if (ulen < 8 || ulen > len) return 1;
     if (get16(u + 6)) {
         uint32_t ps = (sip >> 16) + (sip & 0xFFFF) + (dip >> 16) + (dip & 0xFFFF) + 17u + ulen;
-        if (inet_csum(u, ulen, ps)) return;
+        if (inet_csum(u, ulen, ps)) return 1;
     }
     n->st.udp_rx++;
     for (int i = 0; i < NSOCK; i++)
-        if (n->s[i].cb && n->s[i].port == dport) { n->s[i].cb(n->s[i].ctx, sip, sport, dip, dport, u + 8, ulen - 8, ts); return; }
+        if (n->s[i].cb && n->s[i].port == dport) { n->s[i].cb(n->s[i].ctx, sip, sport, dip, dport, u + 8, ulen - 8, ts); return 1; }
+    return 0;
 }
 
 static void arp_input(net_t *n, const uint8_t *f, int len)
@@ -377,7 +418,12 @@ void net_input(net_t *n, const uint8_t *f, int len, const stamp_t *ts)
     const uint8_t *pl = ip + ihl;
     int plen = tot - ihl;
     switch (ip[9]) {
-    case 17: udp_input(n, sip, dip, pl, plen, ts); break;
+    case 17:
+        if (!udp_input(n, sip, dip, pl, plen, ts) && n->relay_rx) n->relay_rx(n->relay_ctx, ip, tot);
+        break;
+    case 6:
+        if (n->relay_rx) n->relay_rx(n->relay_ctx, ip, tot);
+        break;
     case 1:
         if (plen >= 8 && pl[0] == 8 && !mc && n->ready) {
             uint8_t r[1480];

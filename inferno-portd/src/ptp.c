@@ -590,9 +590,11 @@ static void on_general(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, ui
         if (p->t1 && p->t2) {
             double ms = (double)ts_diff(p->t2, p->t1), sm = (double)ts_diff(p->t4, p->t3);
             double dl = (ms + sm) / 2.0;
-            /* CLK-03: a path delay is never negative; once filtered, a sample more than PTP_DELAY_JUMP_NS off is
-             * refused (a spoof matching req_seq, or a stale pair), never folded in */
-            if (dl < 0 || dl >= 1e7 || (p->have_delay && fabs(dl - p->delay_ns) > PTP_DELAY_JUMP_NS)) {
+            /* CLK-03: a path delay is never negative beyond the stamps' noise (the ready window: 5 us with SFD
+             * stamps, 50 us with software stamps, where a veth measures a few us below 0); once filtered, a sample
+             * more than PTP_DELAY_JUMP_NS off is refused (a spoof matching req_seq, or a stale pair), never folded in */
+            double noise = p->c.ready_ns > 0 ? p->c.ready_ns : PTP_READY_NS;
+            if (dl < -noise || dl >= 1e7 || (p->have_delay && fabs(dl - p->delay_ns) > PTP_DELAY_JUMP_NS)) {
                 uint64_t now = g_now();
                 if (!p->delay_log || now - p->delay_log >= 10000000000ull) {
                     LOGW("PTP: Delay_Resp delay %.0f ns (filtered %.0f ns) refused", dl, p->have_delay ? p->delay_ns : 0.0);

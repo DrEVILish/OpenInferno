@@ -541,6 +541,12 @@ static void test_delay_resp_bound(void)
     CHECKF(s1.delay_ns == s0.delay_ns, "delay_ns %.0f -> %.0f", s0.delay_ns, s1.delay_ns);
     CHECKF(strstr(log, "Delay_Resp") != NULL && strstr(log, "refused") != NULL, "log: %s", log);
 
+    TEST("CLK-03: a slightly negative delay (-2 us, stamp noise inside the 5 us ready window) is still taken");
+    run(11.0);
+    spoof_dresp(-14000LL, &s0, &s1, log, sizeof(log));   /* (5 + 5 - 14) / 2 us */
+    CHECKF(s1.delay_ns != s0.delay_ns && strstr(log, "refused") == NULL, "delay_ns %.0f -> %.0f log: %s", s0.delay_ns,
+           s1.delay_ns, log);
+
     TEST("CLK-03: the leader's real Delay_Resps are still taken afterwards");
     run(5.0);
     ptp_stats_t s2;

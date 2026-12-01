@@ -75,7 +75,7 @@ static void rx_program(port_t *p, int f)
         uint32_t b = c < r->nch && r->col[c] >= 0 ? (uint32_t)r->col[c] : MAP_SILENT;
         w[4 + c / 4] |= b << (8 * (c % 4));
     }
-    tbl_write(p->hw, TBL_RX(f, 1), w + 1, 11);
+    if (tbl_write(p->hw, TBL_RX(f, 1), w + 1, 11)) return;   /* refused and logged: the flow stays off, no media */
     uint32_t w0 = RXW0(r->bps, r->nch, 1);
     tbl_write(p->hw, TBL_RX(f, 0), &w0, 1);
 }
@@ -539,11 +539,13 @@ static void scan(port_t *p, uint64_t now)
         for (int c = 0; c < r->nch; c++) used += r->col[c] >= 0;
         if (!used && r->state == 1) { LOGI("flow %d no longer needed", f + 1); rx_free(p, f, 1); continue; }
         uint32_t pk = tbl_read(p->hw, TBL_RXST(f, 2));
+        if (pk == TBL_BAD) continue;   /* refused read (logged): no verdict on this flow this scan */
         if (pk != r->pkts) {
             r->pkts = pk;
             r->pkts_seen_at = now;
-            r->src_ip = tbl_read(p->hw, TBL_RXST(f, 0));
-            r->src_port = (uint16_t)tbl_read(p->hw, TBL_RXST(f, 1));
+            uint32_t ip = tbl_read(p->hw, TBL_RXST(f, 0)), sp = tbl_read(p->hw, TBL_RXST(f, 1));
+            if (ip != TBL_BAD) r->src_ip = ip;
+            if (sp != TBL_BAD) r->src_port = (uint16_t)sp;
             for (int k = 0; k < MAX_CH; k++)
                 if (p->sub[k].active && p->sub[k].flow == f) set_status(p, k, r->multicast ? SUB_RX_MULTICAST : SUB_RX_UNICAST);
         } else if ((int64_t)(now - (r->pkts_seen_at ? r->pkts_seen_at : r->created)) > 2000000000LL && (int64_t)(now - r->created) > 6000000000LL) {

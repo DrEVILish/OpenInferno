@@ -30,7 +30,9 @@
 //   0x5C RX_TS_GAPS  0x60 RX_LATE_PART (flow frames taken after their play time: played as silence) (all RO)
 // Table words (TBL_ADDR, 10 bits): 0x000 + flow x 16 + w: TX flow (inferno_tx.v); 0x100 + flow x 16 + w: RX flow
 //   configuration, 0x200 + flow x 16 + w: RX flow status (inferno_rx.v). The table RAMs have registered reads; the
-//   word at TBL_ADDR is ready one clock after TBL_ADDR changes (long before the next bus access).
+//   word at ta is ready one clock after ta changes, but a TBL_ADDR bus write reaches ta ~3 clocks after its bus beat,
+//   so an access right behind it can still see the old ta (TBL_DATA reads the live ta). Software reads TBL_ADDR back
+//   until it echoes the address before it touches TBL_DATA (inferno-portd tbl_read / tbl_write).
 `timescale 1ns / 1ps
 `default_nettype none
 module inferno_regs #(

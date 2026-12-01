@@ -39,7 +39,11 @@ static inline void     port_wr(hw_t *h, uint32_t off, uint32_t v) { h->ops->wr(h
 static inline uint32_t clk_rd(hw_t *h, uint32_t off) { return h->ops->rd(h, h->clock_base + off); }
 static inline void     clk_wr(hw_t *h, uint32_t off, uint32_t v) { h->ops->wr(h, h->clock_base + off, v); }
 
-void tbl_write(hw_t *h, uint32_t word_addr, const uint32_t *w, int n);
+/* table words (every backend): TBL_ADDR is written, then read back until it echoes word_addr (the bus write reaches
+ * the FPGA clock domain a few clocks late), and only then is TBL_DATA touched. If it never echoes, the access is
+ * refused and logged (rate-limited): tbl_write returns -1 and writes nothing, tbl_read returns TBL_BAD */
+#define TBL_BAD 0xFFFFFFFFu
+int tbl_write(hw_t *h, uint32_t word_addr, const uint32_t *w, int n);
 uint32_t tbl_read(hw_t *h, uint32_t word_addr);
 
 /* A complete aligned 32-bit access must fit without unsigned addition overflow. */

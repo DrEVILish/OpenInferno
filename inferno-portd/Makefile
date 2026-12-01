@@ -66,7 +66,7 @@ $(PPCB)/test_tx_poll: $(PPCB)/test_tx_poll.o $(PPCB)/util.o
 	$(PPCCC) -static -o $@ $^ -lm
 
 # The hardware test includes a backend with local mocks; libc is never interposed.
-build/host/test_hw.o $(PPCB)/test_hw.o: src/hw_devmem.c
+build/host/test_hw.o $(PPCB)/test_hw.o: src/hw_devmem.c src/fpga_model.c
 build/host/test_hw: build/host/test_hw.o build/host/util.o
 	$(CC) -o $@ $^ -lm
 $(PPCB)/test_hw: $(PPCB)/test_hw.o $(PPCB)/util.o

@@ -58,10 +58,9 @@ static void tx_program(port_t *p, int f)
         w[5 + c / 4] |= b << (8 * (c % 4));
     }
     /* w1..w12, then w0 (it starts the flow) */
-    tbl_write(p->hw, TBL_TX(f, 1), w + 1, 12);
     uint32_t w0 = TXW0(t->multicast ? 32 : 64, 0xB8, t->nch, t->fpp > FPP_MAX_ADV ? FPP_MAX_ADV : t->fpp, t->bps == 4, 1);
-    tbl_write(p->hw, TBL_TX(f, 0), &w0, 1);
-    t->programmed = 1;
+    /* a refused table access (logged) leaves the flow unprogrammed: the tick programs a unicast flow again */
+    t->programmed = !tbl_write(p->hw, TBL_TX(f, 1), w + 1, 12) && !tbl_write(p->hw, TBL_TX(f, 0), &w0, 1);
 }
 
 static void tx_disable(port_t *p, int f)

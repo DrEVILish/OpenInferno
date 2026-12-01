@@ -85,6 +85,8 @@ typedef struct {
     uint32_t own_incr, own_minc;   /* inert copies when this port is not the clock port */
     /* inferno_regs */
     uint32_t inf_ctrl, tbl_addr, tx_tbl[256], rx_tbl[256], rx_st[256];
+    uint32_t ta_pend;   /* tbl_addr_lag: the TBL_ADDR written, applied when ta_pend_n counts down to 0 */
+    int      ta_pend_n;
     uint32_t media_fs, set_msec, set_msub, latency;
     uint32_t tx_packets, tx_overruns, rx_ok, rx_bad, rx_late, rx_early, rx_underruns, rx_gaps, rx_late_part;
     struct { int run; uint32_t next_t; int fpp; } txf[NTXF];
@@ -647,7 +649,10 @@ static void inf_wr(model_t *m, uint32_t o, uint32_t v)
 {
     switch (o) {
     case INF_CTRL: m->inf_ctrl = v & 0x7F03; break;
-    case INF_TBL_ADDR: m->tbl_addr = v & 0x3FF; break;
+    case INF_TBL_ADDR:
+        if (m->c.tbl_addr_lag) { m->ta_pend = v & 0x3FF; m->ta_pend_n = 2; }   /* this access, then one more */
+        else m->tbl_addr = v & 0x3FF;
+        break;
     case INF_TBL_DATA: {
         uint32_t a = m->tbl_addr & 0x3FF;
         if (a < 0x100) {
@@ -806,7 +811,9 @@ static void aoip_wr(model_t *m, uint32_t blk, uint32_t o, uint32_t v)
     }
 }
 
-static uint32_t m_rd(hw_t *h, uint32_t a)
+static void ta_lag(model_t *m) { if (m->ta_pend_n && --m->ta_pend_n == 0) m->tbl_addr = m->ta_pend; }
+
+static uint32_t m_rd1(hw_t *h, uint32_t a)
 {
     model_t *m = h->priv;
     advance(m);
@@ -849,7 +856,14 @@ static uint32_t m_rd(hw_t *h, uint32_t a)
     return 0;
 }
 
-static void m_wr(hw_t *h, uint32_t a, uint32_t v)
+static uint32_t m_rd(hw_t *h, uint32_t a)
+{
+    uint32_t v = m_rd1(h, a);
+    ta_lag(h->priv);
+    return v;
+}
+
+static void m_wr1(hw_t *h, uint32_t a, uint32_t v)
 {
     model_t *m = h->priv;
     advance(m);
@@ -890,6 +904,12 @@ static void m_wr(hw_t *h, uint32_t a, uint32_t v)
             if (reg == 5 || (reg >= 6 && reg <= 9)) cs2k_apply(m);
         }
     }
+}
+
+static void m_wr(hw_t *h, uint32_t a, uint32_t v)
+{
+    m_wr1(h, a, v);
+    ta_lag(h->priv);
 }
 
 static int m_fd(hw_t *h) { model_t *m = h->priv; return m->c.phy_fd; }

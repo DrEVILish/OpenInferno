@@ -113,7 +113,8 @@ static void heartbeat(port_t *p)
             if (p->rx[f].used && p->rx[f].state) {
                 l = tbl_read(p->hw, TBL_RXST(f, 3));
                 uint32_t z = 0;
-                tbl_write(p->hw, TBL_RXST(f, 3), &z, 1);
+                if (l == TBL_BAD) l = 0;   /* refused (logged): report 0, keep the peak for the next report */
+                else tbl_write(p->hw, TBL_RXST(f, 3), &z, 1);
             }
             bb_u32(&b, (int32_t)l < 0 ? 0 : l);
         }

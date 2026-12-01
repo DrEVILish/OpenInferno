@@ -60,14 +60,32 @@ hw_t *hw_devmem_open(uint64_t phys, uint32_t size)
     return h;
 }
 
-void tbl_write(hw_t *h, uint32_t word_addr, const uint32_t *w, int n)
+/* INF-03: the TBL_ADDR write reaches the FPGA clock domain ~3 clocks after its bus beat and TBL_DATA reads the live
+ * address, so a TBL_DATA access straight after the write can hit the old word (a torn read: old hi half, new lo half
+ * on the desk). Read TBL_ADDR back until it echoes; 8 reads are far more than the crossing needs */
+#define TBL_SETTLE_READS 8
+static int tbl_settle(hw_t *h, uint32_t word_addr)
 {
+    static uint64_t last_log;
     port_wr(h, INF_TBL_ADDR, word_addr);
+    for (int i = 0; i < TBL_SETTLE_READS; i++)
+        if ((port_rd(h, INF_TBL_ADDR) & 0x3FF) == word_addr) return 0;
+    uint64_t now = g_now();
+    if (!last_log || now - last_log >= 10000000000ull) {
+        LOGW("table word 0x%03x: TBL_ADDR never echoed in %d reads; access refused", word_addr, TBL_SETTLE_READS);
+        last_log = now;
+    }
+    return -1;
+}
+
+int tbl_write(hw_t *h, uint32_t word_addr, const uint32_t *w, int n)
+{
+    if (tbl_settle(h, word_addr)) return -1;
     for (int i = 0; i < n; i++) port_wr(h, INF_TBL_DATA, w[i]);
+    return 0;
 }
 
 uint32_t tbl_read(hw_t *h, uint32_t word_addr)
 {
-    port_wr(h, INF_TBL_ADDR, word_addr);
-    return port_rd(h, INF_TBL_DATA);
+    return tbl_settle(h, word_addr) ? TBL_BAD : port_rd(h, INF_TBL_DATA);
 }

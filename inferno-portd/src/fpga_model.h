@@ -42,6 +42,8 @@ typedef struct {
     int64_t (*rx_noise_ns)(const uint8_t *, int); /* test-only timestamp error, NULL in production */
     uint32_t oiob_info;       /* OIOB_ID reads OIOB, OIOB_INFO this; 0: no OIOB block (io builds up to 35) */
     int      iobuild;         /* FCAP_ID reads OFCP, FCAP_INFO this io build; 0: no aes_fcap */
+    int      tbl_addr_lag;    /* test-only: a TBL_ADDR write takes effect after one more register access (the bus's
+                               * clock crossing on the real FPGA) */
 } model_cfg_t;
 
 hw_t *model_open(const model_cfg_t *cfg);

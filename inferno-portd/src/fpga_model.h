@@ -44,6 +44,9 @@ typedef struct {
     int      iobuild;         /* FCAP_ID reads OFCP, FCAP_INFO this io build; 0: no aes_fcap */
     int      tbl_addr_lag;    /* test-only: a TBL_ADDR write takes effect after one more register access (the bus's
                                * clock crossing on the real FPGA) */
+    int      clock_noinf;     /* 0: clock port has inferno_regs (OIN2 at +0x100); 1: g_noinf (io b32 / octet-15: +0x100..+0x1FF
+                               * read 0, writes vanish, CLOCK_CMD bit1 loads 0); 2: g_noinf + OMS1 media-seconds shim
+                               * (+0x100 reads 0, +0x1FC reads OMS1, SET_MSEC/MSUB/MEDIA_SEC/SUB work) */
 } model_cfg_t;
 
 hw_t *model_open(const model_cfg_t *cfg);

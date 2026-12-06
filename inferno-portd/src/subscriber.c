@@ -63,6 +63,13 @@ int fc_build_request(const port_t *p, uint16_t seq, uint32_t rate, uint32_t bps,
     return rr_make(out, DBCP1, seq, 0x0100, 0, b.d, (int)b.len);
 }
 
+static void rx_baseline_pkts(port_t *p, int f)
+{
+    rxflow_t *r = &p->rx[f];
+    uint32_t pk = tbl_read(p->hw, TBL_RXST(f, 2));
+    if (pk != TBL_BAD) { r->pkts = r->pkts_base = pk; r->pkts_set = 1; }
+}
+
 static void rx_program(port_t *p, int f)
 {
     rxflow_t *r = &p->rx[f];
@@ -136,6 +143,7 @@ static void on_fc_reply(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, u
                 memcpy(r->handle, d + RR_HDR, 6);
                 r->state = 1;
                 r->created = g_now();
+                rx_baseline_pkts(p, f);
                 rx_program(p, f);
                 for (int k = 0; k < MAX_CH; k++) if (p->sub[k].active && p->sub[k].flow == f) set_status(p, k, SUB_IN_PROGRESS);
                 LOGI("flow %d from %s: %d channels, fpp %d", f + 1, r->host, r->nch, r->fpp);
@@ -151,12 +159,16 @@ static void on_fc_reply(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, u
             }
         } else if (op == 0x0102 && r->state == 2) {
             if (code == 1) {
+                int old_nch = r->nch;
                 r->nch = r->pend_nch;
                 for (int c = 0; c < r->nch; c++) {
                     int k = r->pend_col[c];
+                    uint16_t old_tx = c < old_nch ? r->txch[c] : 0;
+                    int16_t  old_col = c < old_nch ? r->col[c] : -1;
+                    int16_t  new_col = (int16_t)(k >= 0 && k < p->channels && p->sub[k].active && p->sub[k].flow == f && p->sub[k].slot == c ? k : -1);
                     r->txch[c] = r->pend_txch[c];
-                    r->col[c] = k >= 0 && k < p->channels && p->sub[k].active && p->sub[k].flow == f && p->sub[k].slot == c ? k : -1;
-                    if (r->col[c] >= 0) p->subs_gen++;
+                    r->col[c] = new_col;
+                    if (new_col >= 0 && (new_col != old_col || r->txch[c] != old_tx)) p->subs_gen++;
                 }
                 rx_program(p, f);
                 for (int k = 0; k < MAX_CH; k++) if (p->sub[k].active && p->sub[k].flow == f && p->sub[k].status < SUB_IN_PROGRESS) set_status(p, k, SUB_IN_PROGRESS);
@@ -387,6 +399,7 @@ static void attach_mcast(port_t *p, int k, const advch_t *a)
         r->shift = shift_frames(p, (uint32_t)lat);
         for (int c = 0; c < MAXFCH; c++) { r->col[c] = -1; r->txch[c] = 0; }
         r->created = g_now();
+        rx_baseline_pkts(p, f);
         net_join(p->net, grp);
         LOGI("multicast flow %d: bundle %s on %s:%ld", f + 1, fq, b, port);
     }
@@ -435,7 +448,7 @@ static void resolve(port_t *p, uint64_t now)
                 if (r->col[c] < 0 && r->txch[c] == a.id) {
                     r->col[c] = (int16_t)k; s->flow = f; s->slot = c;
                     rx_program(p, f);
-                    set_status(p, k, r->pkts ? SUB_RX_UNICAST : SUB_IN_PROGRESS);
+                    set_status(p, k, r->pkts_seen_at ? SUB_RX_UNICAST : SUB_IN_PROGRESS);
                     done = 1;
                 }
             for (int c = 0; c < MIN(r->nch + 1, r->per) && !done; c++)   /* a free slot, or one more channel */
@@ -540,15 +553,21 @@ static void scan(port_t *p, uint64_t now)
         if (!used && r->state == 1) { LOGI("flow %d no longer needed", f + 1); rx_free(p, f, 1); continue; }
         uint32_t pk = tbl_read(p->hw, TBL_RXST(f, 2));
         if (pk == TBL_BAD) continue;   /* refused read (logged): no verdict on this flow this scan */
-        if (pk != r->pkts) {
+        if (!r->pkts_set) {
+            r->pkts = r->pkts_base = pk;
+            r->pkts_set = 1;
+        } else if (pk != r->pkts) {
             r->pkts = pk;
             r->pkts_seen_at = now;
             uint32_t ip = tbl_read(p->hw, TBL_RXST(f, 0)), sp = tbl_read(p->hw, TBL_RXST(f, 1));
             if (ip != TBL_BAD) r->src_ip = ip;
             if (sp != TBL_BAD) r->src_port = (uint16_t)sp;
-            for (int k = 0; k < MAX_CH; k++)
-                if (p->sub[k].active && p->sub[k].flow == f) set_status(p, k, r->multicast ? SUB_RX_MULTICAST : SUB_RX_UNICAST);
-        } else if ((int64_t)(now - (r->pkts_seen_at ? r->pkts_seen_at : r->created)) > 2000000000LL && (int64_t)(now - r->created) > 6000000000LL) {
+            for (int c = 0; c < r->nch; c++) {
+                int k = r->col[c];
+                if (k >= 0 && p->sub[k].active && p->sub[k].flow == f)
+                    set_status(p, k, r->multicast ? SUB_RX_MULTICAST : SUB_RX_UNICAST);
+            }
+        } else if (r->state == 1 && (int64_t)(now - (r->pkts_seen_at ? r->pkts_seen_at : r->created)) > 2000000000LL && (int64_t)(now - r->created) > 6000000000LL) {
             LOGW("flow %d from %s: no media, its channels are orphaned", f + 1, r->host);
             for (int k = 0; k < MAX_CH; k++)
                 if (p->sub[k].active && p->sub[k].flow == f) {

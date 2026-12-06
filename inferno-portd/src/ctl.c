@@ -86,7 +86,7 @@ static void status(port_t *p, char *o, size_t sz)
         if (p->rx[f].used) {
             nrx++;
             outf(o, sz, "rxflow%d=%s %s %dch fpp%d state%d pkts%u\n", f + 1, p->rx[f].multicast ? "mcast" : "ucast", p->rx[f].host,
-                 p->rx[f].nch, p->rx[f].fpp, p->rx[f].state, p->rx[f].pkts);
+                 p->rx[f].nch, p->rx[f].fpp, p->rx[f].state, (uint32_t)(p->rx[f].pkts - p->rx[f].pkts_base));
         }
     outf(o, sz, "txflows=%d\nrxflows=%d\n", ntx, nrx);
     int subs = 0, rcv = 0;

@@ -877,6 +877,133 @@ static void test_ctl_relay_smoke(void)
     free(W); W = NULL;
 }
 
+/* INF-03 / INF-05 (rx pkts baseline): two ports, PTP off, A's TX channels advertised as in test_ctl_subs */
+static void subs_pair(void)
+{
+    if (A.hw) { portd_stop(&A); A.hw->ops->close(A.hw); A.hw = NULL; }
+    if (B.hw) { portd_stop(&B); B.hw->ops->close(B.hw); B.hw = NULL; }
+    W = model_wire_new();
+    port_defaults(&A); port_defaults(&B);
+    A.n = 0; snprintf(A.desk, sizeof(A.desk), "FOH"); A.mac[5] = 0x11;
+    B.n = 1; snprintf(B.desk, sizeof(B.desk), "MON"); B.mac[5] = 0x22; A.lat_mode = B.lat_mode = 3;
+    portd_opts_t o = { 1, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&A, mk(0, 1, 0.0, TOD_L), &o) == 0);
+    CHECK(portd_start(&B, mk(1, 2, 0.0, TOD_L), &o) == 0);
+    run(5.0);
+}
+static void subs_pair_end(void)
+{
+    model_wire_delay(W, NULL);
+    model_wire_drop(W, NULL);
+    portd_stop(&A); A.hw->ops->close(A.hw); A.hw = NULL;
+    portd_stop(&B); B.hw->ops->close(B.hw); B.hw = NULL;
+    free(W); W = NULL;
+}
+static unsigned long long subs_gen_of(port_t *p)
+{
+    char out[16384];
+    unsigned long long g = 0;
+    CHECK(ctl_exec(p, "status", out, sizeof(out)) == 0 && parse_subs_gen(out, &g));
+    return g;
+}
+static FILE *cap_tf;
+static int cap_fd = -1;
+static void cap_begin(void) { fflush(stderr); cap_tf = tmpfile(); cap_fd = dup(2); dup2(fileno(cap_tf), 2); }
+static void cap_end(char *buf, size_t sz)
+{
+    fflush(stderr);
+    dup2(cap_fd, 2); close(cap_fd); cap_fd = -1;
+    rewind(cap_tf);
+    size_t n = fread(buf, 1, sz - 1, cap_tf);
+    buf[n] = 0;
+    fclose(cap_tf);
+}
+static int count_of(const char *hay, const char *ndl)
+{
+    int n = 0;
+    for (const char *x = hay; (x = strstr(x, ndl)) != NULL; x++) n++;
+    return n;
+}
+
+/* media to B's unicast RX flow ports arrives 10 ms late (a sender whose packets all miss the play time) */
+static uint64_t late_to_b(const uint8_t *f, int len)
+{
+    if (len < 42 || f[12] != 0x08 || f[13] != 0x00 || f[23] != 17) return 0;
+    uint16_t dp = (uint16_t)((f[36] << 8) | f[37]);
+    for (int i = 0; i < NRXF; i++) if (B.rx[i].used && !B.rx[i].multicast && B.rx[i].rx_port == dp) return 10000000ull;
+    return 0;
+}
+
+static void test_rx_pkts_baseline(void)
+{
+    TEST("INF-03: a flow re-created in a used RX slot counts from the slot's packet total, never from 0");
+    subs_pair();
+    CHECK(sub_subscribe(&B, 0, "01", "FOH-1") == 0 && sub_subscribe(&B, 1, "02", "FOH-1") == 0);
+    run(10.0);
+    CHECKF(receiving(&B, 0, 2) == 2, "%d of 2 receiving before the media goes late", receiving(&B, 0, 2));
+    model_stats_t m0, m1;
+    model_get_stats(B.hw, &m0);
+    model_wire_delay(W, late_to_b);
+    char log[65536];
+    int orphaned = 0, flaps = 0, cycles = 0, was_unres = 0;
+    unsigned long long g0 = 0;
+    cap_begin();
+    for (int i = 0; i < 300; i++) {
+        run(0.1);
+        int unres = B.sub[0].status == SUB_UNRESOLVED;
+        if (unres && !was_unres) { if (!orphaned) { orphaned = 1; g0 = subs_gen_of(&B); } else cycles++; }
+        was_unres = unres;
+        if (orphaned && receiving(&B, 0, 2)) flaps++;
+    }
+    cap_end(log, sizeof(log));
+    unsigned long long g1 = subs_gen_of(&B);
+    model_get_stats(B.hw, &m1);
+    CHECKF(orphaned && count_of(log, "no media") >= 1, "orphaned %d log: %.400s", orphaned, log);
+    CHECKF(flaps == 0, "receiving() > 0 in %d of the 100 ms samples after the first orphan (the old slot total taken as media)", flaps);
+    CHECKF(m1.rx_late > m0.rx_late, "rx_late %llu -> %llu", (unsigned long long)m0.rx_late, (unsigned long long)m1.rx_late);
+    /* honest cycles: per channel unresolved -> in progress, 2 moves; a fake rx_unicast adds a third */
+    CHECKF(cycles >= 1 && g1 - g0 <= 4ull * (unsigned long long)cycles + 4, "subs_gen +%llu over %d re-create cycles",
+           g1 - g0, cycles);
+    subs_pair_end();
+}
+
+static void test_rx_update_gen_and_inflight(void)
+{
+    TEST("INF-05: a flow update (0x0102) moves subs_gen only for the columns it changed");
+    subs_pair();
+    for (int k = 0; k < 8; k++) {
+        char ch[8];
+        snprintf(ch, sizeof(ch), "%02d", k + 1);
+        CHECK(sub_subscribe(&B, k, ch, "FOH-1") == 0);
+    }
+    run(10.0);
+    CHECKF(receiving(&B, 0, 8) == 8 && flows(&B, 0) == 1, "%d of 8 receiving, %d RX flows", receiving(&B, 0, 8), flows(&B, 0));
+    unsigned long long ga = subs_gen_of(&B);
+    CHECK(sub_subscribe(&B, 8, "09", "FOH-1") == 0);
+    run(10.0);
+    unsigned long long gb = subs_gen_of(&B);
+    CHECKF(receiving(&B, 0, 9) == 9 && flows(&B, 0) == 1, "%d of 9 receiving, %d RX flows", receiving(&B, 0, 9), flows(&B, 0));
+    /* RX 9: unresolved, in progress, rx_unicast, its new column: 4 (not 1 per column of the flow) */
+    CHECKF(gb - ga <= 4, "subs_gen +%llu for one added channel", gb - ga);
+
+    TEST("INF-03: a flow with an update in flight (state 2) and no media is not orphaned; the update then completes");
+    int f = B.sub[0].flow;
+    CHECK(sub_subscribe(&B, 9, "10", "FOH-1") == 0);
+    for (int i = 0; i < 3000 && !(f >= 0 && B.rx[f].state == 2); i++) run(0.001);
+    CHECKF(f >= 0 && B.rx[f].state == 2, "no update in flight (flow %d)", f);
+    model_wire_cut(W, 1);   /* no media, no reply */
+    char log[65536];
+    cap_begin();
+    run(10.0);
+    cap_end(log, sizeof(log));
+    CHECKF(B.rx[f].used && B.rx[f].state == 2 && strstr(log, "no media") == NULL, "flow %d used %d state %d log: %.400s", f,
+           B.rx[f].used, B.rx[f].state, log);
+    model_wire_cut(W, 0);
+    run(15.0);
+    CHECKF(receiving(&B, 0, 10) == 10, "%d of 10 receiving after the wire is back", receiving(&B, 0, 10));
+    subs_pair_end();
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -1022,5 +1149,7 @@ int main(void)
     clockmode_trim();
     test_ctl_subs();
     test_ctl_relay_smoke();
+    test_rx_pkts_baseline();
+    test_rx_update_gen_and_inflight();
     return t_done("test_inproc");
 }

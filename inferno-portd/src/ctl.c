@@ -126,6 +126,7 @@ static const char *sub_status_name(int st)
     case SUB_TOO_MANY:     return "too_many";
     case SUB_TX_FAIL:      return "tx_fail";
     case SUB_LATENCY:      return "latency";
+    case SUB_LATE:         return "late";
     case SUB_RX_UNICAST:   return "rx_unicast";
     case SUB_RX_MULTICAST: return "rx_multicast";
     default:               return "unknown";

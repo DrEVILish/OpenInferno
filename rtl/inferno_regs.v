@@ -28,6 +28,7 @@
 //   0x3C CAPS2       RO bits 7:0 MAX_FPP, bits 9:8 MAXLAT (the largest latency mode built), bits 31:16 TX ring frames
 //   0x40 TX_PACKETS  0x44 TX_OVERRUNS  0x48 RX_OK  0x4C RX_BAD  0x50 RX_LATE  0x54 RX_EARLY  0x58 RX_UNDERRUNS
 //   0x5C RX_TS_GAPS  0x60 RX_LATE_PART (flow frames taken after their play time: played as silence) (all RO)
+//   0xFC RESERVED    RO 0 on Inferno ports (clock-port g_noinf media-seconds shim uses +0x1FC = "OMS1" 0x4F4D5331)
 // Table words (TBL_ADDR, 10 bits): 0x000 + flow x 16 + w: TX flow (inferno_tx.v); 0x100 + flow x 16 + w: RX flow
 //   configuration, 0x200 + flow x 16 + w: RX flow status (inferno_rx.v). The table RAMs have registered reads; the
 //   word at ta is ready one clock after ta changes, but a TBL_ADDR bus write reaches ta ~3 clocks after its bus beat,
@@ -152,6 +153,7 @@ module inferno_regs #(
             8'h58: rdata = rx_underruns;
             8'h5C: rdata = rx_ts_gaps;
             8'h60: rdata = rx_late_part;
+            // 8'hFC reserved for clock-port media-seconds shim capability ID ("OMS1"); Inferno ports read 0 via default
             default: rdata = 32'd0;
         endcase
     end

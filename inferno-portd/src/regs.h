@@ -59,6 +59,10 @@
 #define INF_MODEL_RXPAT_BAD (INF_BASE + 0xE4)
 #define INF_MODEL_COLSRC    (INF_BASE + 0xE8)   /* write the column, read {valid 31, port 23:16, tx column 7:0} */
 #define INF_ID_VALUE     0x4F494E32u
+/* 0x1FC (inferno_regs 0xFC, reserved; reads 0 on Inferno ports): clock-port media-seconds shim capability ID
+ * on io images whose clock port has no Inferno block (aoip_port g_noinf + shim: SET_MSEC/MSUB/MEDIA_SEC/SUB) */
+#define INF_OMS_ID       (INF_BASE + 0xFC)
+#define INF_OMS_ID_VALUE 0x4F4D5331u   /* "OMS1" */
 
 /* table words (TBL_ADDR) */
 #define TBL_TX(f, w)     (0x000 + 16 * (f) + (w))

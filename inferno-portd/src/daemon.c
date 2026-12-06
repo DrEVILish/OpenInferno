@@ -36,6 +36,18 @@ int portd_start(port_t *p, hw_t *hw, const portd_opts_t *o)
         LOGE("port block: IDs 0x%08x / 0x%08x (want OAP2 / OIN2): not an Inferno-capable port", id, iid);
         return -1;
     }
+    /* ptp_clock loads its media seconds from the clock port's +0x100 block (SET_MSEC / SET_MSUB, top_ecp5 smsec[0]):
+     * either a full Inferno block (OIN2 at +0x100) or the clock-port media-seconds shim (OMS1 at +0x1FC). Without either
+     * (io b32 / octet-15: Inferno on port F only), CLOCK_CMD bit 1 zeroes the desk's media seconds on every load. */
+    if (o->clock_owner) {
+        uint32_t cid = hw_rd(hw, hw->clock_base + INF_ID);
+        uint32_t oms = hw_rd(hw, hw->clock_base + INF_OMS_ID);
+        if (cid != INF_ID_VALUE && oms != INF_OMS_ID_VALUE) {
+            LOGE("--owner: clock port has neither Inferno (0x%08x at +0x100, want OIN2) nor media-seconds shim "
+                 "(0x%08x at +0x1FC, want OMS1): this io image cannot load the media clock", cid, oms);
+            return -1;
+        }
+    }
     uint32_t caps = port_rd(hw, INF_CAPS), caps2 = port_rd(hw, INF_CAPS2);
     p->caps_ch = (int)(caps & 0xFF);
     p->caps_fch = (int)((caps >> 8) & 0xFF);

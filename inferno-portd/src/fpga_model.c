@@ -804,7 +804,7 @@ static void aoip_wr(model_t *m, uint32_t blk, uint32_t o, uint32_t v)
         if (v & 1) { m->sec = ((uint64_t)m->set_sec_hi << 32) | m->set_sec_lo; m->ns = m->set_ns; m->frac24 = 0; }
         if (v & 2) {
             m->media_pos_unwrapped += (double)(int32_t)(m->set_media - m->media_ts);
-            m->media_ts = m->set_media; m->media_sec = m->set_msec; m->media_sub = m->set_msub;
+            m->media_ts = m->set_media; m->media_sec = m->c.clock_noinf == 1 ? 0 : m->set_msec; m->media_sub = m->c.clock_noinf == 1 ? 0 : m->set_msub;
         }
         break;
     default: break;
@@ -828,6 +828,12 @@ static uint32_t m_rd1(hw_t *h, uint32_t a)
     if (a >= m->c.clock_base + INF_BASE && a < m->c.clock_base + INF_BASE + 0x100) {
         /* the clock port's media-clock registers: one desk clock in the model (the port's own block aliases it) */
         uint32_t o = a - m->c.clock_base;
+        if (m->c.clock_noinf == 1) return 0;
+        if (m->c.clock_noinf == 2) {
+            if (o == INF_OMS_ID) return INF_OMS_ID_VALUE;
+            if (o == INF_SET_MSEC || o == INF_SET_MSUB || o == INF_MEDIA_SEC || o == INF_MEDIA_SUB) return inf_rd(m, o);
+            return 0;
+        }
         if (o == INF_MEDIA_FS || o == INF_SET_MSEC || o == INF_SET_MSUB || o == INF_MEDIA_SEC || o == INF_MEDIA_SUB || o == INF_ID)
             return inf_rd(m, o);
         return 0;
@@ -877,6 +883,11 @@ static void m_wr1(hw_t *h, uint32_t a, uint32_t v)
     if (a >= m->c.clock_base && a < m->c.clock_base + 0x100) { aoip_wr(m, m->c.clock_base, a - m->c.clock_base, v); return; }
     if (a >= m->c.clock_base + INF_BASE && a < m->c.clock_base + INF_BASE + 0x100) {
         uint32_t o = a - m->c.clock_base;
+        if (m->c.clock_noinf == 1) return;
+        if (m->c.clock_noinf == 2) {
+            if (o == INF_SET_MSEC || o == INF_SET_MSUB) inf_wr(m, o, v);
+            return;
+        }
         if (o == INF_MEDIA_FS || o == INF_SET_MSEC || o == INF_SET_MSUB) inf_wr(m, o, v);
         return;
     }
@@ -947,6 +958,11 @@ hw_t *model_open(const model_cfg_t *cfg)
     m->desk_ratio_rel = 1.0;
     m->sec = cfg->tod_start_ns / 1000000000ull;
     m->ns = (uint32_t)(cfg->tod_start_ns % 1000000000ull);
+    if (cfg->clock_noinf) {   /* clock port without Inferno: ToD and media time both counted from FPGA load */
+        m->media_sec = (uint32_t)m->sec;
+        m->media_sub = (uint32_t)((uint64_t)m->ns * 48000u / 1000000000ull);
+        m->media_ts = m->media_sec * 48000u + m->media_sub;
+    }
     h->ops = &model_ops;
     h->priv = m;
     h->port_base = cfg->port_base;

@@ -618,7 +618,7 @@ ptp_t *ptp_new(net_t *n, dclock_t *clk, const uint8_t mac[6], const ptp_cfg_t *c
     p->c = *cfg;
     memcpy(p->uuid, mac, 6);
     p->parent = -1;
-    p->state = PTP_LISTENING;
+    p->state = cfg->role == PTP_ROLE_OFF ? PTP_DISABLED : cfg->role == PTP_ROLE_LEADER ? PTP_MASTER : PTP_LISTENING;
     p->start = g_now();
     if (p->clk) p->servo.last_ppb = dclock_freq(p->clk);
     servo_init(&p->servo);
@@ -646,7 +646,9 @@ void ptp_set_role(ptp_t *p, int role, int steer)
     p->step_holdover_log = 0;
     p->compete_log = 0;
     p->st.competing_leader = 0;
-    set_state(p, role == PTP_ROLE_OFF ? PTP_DISABLED : PTP_LISTENING, 0);
+    set_state(p, role == PTP_ROLE_OFF ? PTP_DISABLED : role == PTP_ROLE_LEADER ? PTP_MASTER : PTP_LISTENING, 0);
+    p->next_bmca = 0;
+    p->next_sync = 0;
     p->start = g_now();
 }
 
@@ -685,7 +687,6 @@ static void bmca(ptp_t *p, uint64_t now)
                 p->compete_log = now;
             }
         } else p->st.competing_leader = 0;
-        if (p->state != PTP_MASTER && (int64_t)(now - p->start) < (int64_t)(4 * MAX(sync_ns(p), 1000000000ull))) return;
         p->parent = -1;
         set_state(p, PTP_MASTER, 0);
         return;

@@ -199,6 +199,7 @@ struct dclock {
     int      acquired;         /* a follower's frequency acquisition has completed once (issue 007) */
     int      trim_glide;       /* Desk leads is gliding the NCO to the --trim-ppm value, since trim_t0 */
     uint64_t trim_t0;
+    uint64_t trim_hold_until;  /* hold leader_ppb for >1 s after entering DCLK_LEADER so F->L respects 1 ppm/s rolling slew */
     uint64_t next_audio, next_check, last_cs_write;
     int      loaded;
     void   (*onload)(void *);
@@ -289,6 +290,7 @@ static void enter(dclock_t *d, int mode)
     d->cs_base = d->cs_ppm;
     d->wait_lock = mode == DCLK_FOLLOWER;
     loop_restart(d);
+    d->trim_hold_until = mode == DCLK_LEADER ? g_now() + 1000000000ull + DCLK_PERIOD_NS : 0;
 }
 
 /* HOLDOVER is the source lost: clockfail makes it GO LEADER. Every change glides (dclock_tick): a leader takes the
@@ -396,6 +398,10 @@ static void write_incs(dclock_t *d)
  * from the followed frequency after Sync to Dante), logged when the glide starts and when it is done */
 static void lead_trim_glide(dclock_t *d, uint64_t now)
 {
+    if (d->trim_hold_until) {
+        if ((int64_t)(now - d->trim_hold_until) < 0) return;
+        d->trim_hold_until = 0;
+    }
     double want = d->c.trim_ppm * 1000.0, lim = DCLK_LEAD_GLIDE_PPM_S * 1000.0 * (double)DCLK_PERIOD_NS * 1e-9;
     if (d->leader_ppb == want) return;
     if (!d->trim_glide) {

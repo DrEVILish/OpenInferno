@@ -385,9 +385,13 @@ static void test_cold_start(double days)
     b_tod_off = -(int64_t)llround(days * 86400e9);
     setup(0, -2);
     model_wire_drop(W, drop_dresp);
-    run(5.0);
+    dclock_stats_t c = { 0 };
+    for (int i = 0; i < 30 && c.steps == 0; i++) {
+        run(0.1);
+        dclock_get_stats(B.clk, &c);
+    }
+    run(0.5);   /* hold with Delay_Resp still dropped: no second step before delays arrive */
     ptp_stats_t s;
-    dclock_stats_t c;
     ptp_get_stats(B.ptp, &s);
     dclock_get_stats(B.clk, &c);
     uint32_t as, an, bs, bn;
@@ -679,6 +683,67 @@ static void test_ptp_leader_pin_and_sticky(void)
     teardown();
 }
 
+
+static void test_leader_skip_listening(void)
+{
+    ptp_stats_t pa, pb;
+
+    TEST("CLK-01: forced Desk-leads starts straight in MASTER without 4 s LISTENING window (AUTO keeps 4 s listen)");
+    W = model_wire_new();
+    port_defaults(&A); port_defaults(&B);
+    A.n = 0; snprintf(A.desk, sizeof(A.desk), "FOH"); A.mac[5] = 0x11;
+    A.cfg_ip = IP4(169, 254, 10, 1); A.cfg_mask = IP4(255, 255, 0, 0);
+    B.n = 1; snprintf(B.desk, sizeof(B.desk), "MON"); B.mac[5] = 0x22;
+    B.cfg_ip = IP4(169, 254, 10, 2); B.cfg_mask = IP4(255, 255, 0, 0);
+    portd_opts_t oa = { 1, 0, 0, 0, 0, PTP_ROLE_LEADER, 0, -2, 0, 0, 0, 0 };
+    portd_opts_t ob = { 1, 0, 0, 0, 0, PTP_ROLE_AUTO,   0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&A, mk(0, 1, 0.0, 0.0, 1760000000ull * 1000000000ull, 0), &oa) == 0);
+    CHECK(portd_start(&B, mk(1, 2, 0.0, 0.0, 1760000000ull * 1000000000ull, 0), &ob) == 0);
+    ns = 0;
+    run(0.5);
+    ptp_get_stats(A.ptp, &pa);
+    CHECKF(pa.state == PTP_MASTER && pa.syncs_tx >= 2 && pa.fups_tx >= 2,
+           "forced leader at 0.5 s: state=%s syncs_tx=%llu fups_tx=%llu",
+           ptp_state_name(pa.state), (unsigned long long)pa.syncs_tx, (unsigned long long)pa.fups_tx);
+    teardown();
+
+    /* Control: PTP_ROLE_AUTO alone on the wire still waits 4 s in LISTENING before becoming MASTER */
+    W = model_wire_new();
+    port_defaults(&A); port_defaults(&B);
+    A.n = 0; snprintf(A.desk, sizeof(A.desk), "FOH"); A.mac[5] = 0x11;
+    A.cfg_ip = IP4(169, 254, 10, 1); A.cfg_mask = IP4(255, 255, 0, 0);
+    B.n = 1; snprintf(B.desk, sizeof(B.desk), "MON"); B.mac[5] = 0x22;
+    B.cfg_ip = IP4(169, 254, 10, 2); B.cfg_mask = IP4(255, 255, 0, 0);
+    portd_opts_t oa_off = { 0, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&A, mk(0, 1, 0.0, 0.0, 1760000000ull * 1000000000ull, 0), &oa_off) == 0);
+    CHECK(portd_start(&B, mk(1, 2, 0.0, 0.0, 1760000000ull * 1000000000ull, 0), &ob) == 0);
+    ns = 0;
+    run(1.0);
+    ptp_get_stats(B.ptp, &pb);
+    CHECKF(pb.state == PTP_LISTENING && pb.syncs_tx == 0,
+           "AUTO at 1.0 s: state=%s syncs_tx=%llu", ptp_state_name(pb.state), (unsigned long long)pb.syncs_tx);
+    run(4.0);
+    ptp_get_stats(B.ptp, &pb);
+    CHECKF(pb.state == PTP_MASTER && pb.syncs_tx >= 2,
+           "AUTO at 5.0 s: state=%s syncs_tx=%llu", ptp_state_name(pb.state), (unsigned long long)pb.syncs_tx);
+    teardown();
+
+    /* Live switch F -> L enters PTP_MASTER immediately without LISTENING/HOLDOVER detour */
+    setup(0, -2);
+    settle();
+    ptp_get_stats(B.ptp, &pb);
+    uint64_t tx0 = pb.syncs_tx;
+    ptp_set_role(B.ptp, PTP_ROLE_LEADER, 1);
+    CHECKF(ptp_state(B.ptp) == PTP_MASTER && dclock_mode(B.clk) == DCLK_LEADER,
+           "after F->L: state=%s dclk_mode=%d", ptp_state_name(ptp_state(B.ptp)), dclock_mode(B.clk));
+    run(0.5);
+    ptp_get_stats(B.ptp, &pb);
+    CHECKF(pb.state == PTP_MASTER && pb.syncs_tx - tx0 >= 2,
+           "0.5 s after F->L: state=%s syncs_tx=+%llu",
+           ptp_state_name(pb.state), (unsigned long long)(pb.syncs_tx - tx0));
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -694,6 +759,7 @@ int main(void)
     test_no_step_after_lock();
     test_delay_resp_bound();
     test_ptp_leader_pin_and_sticky();
+    test_leader_skip_listening();
     /* the PRO1's default: the glide at the loop's 5 ppm/s (the phase moves with it), then locked */
     test_acquisition(50.0, 0, 12.0, 30.0, 13.0, 12);
     test_acquisition(-50.0, 0, 12.0, 30.0, 13.0, 12);

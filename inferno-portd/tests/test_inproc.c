@@ -934,16 +934,23 @@ static uint64_t late_to_b(const uint8_t *f, int len)
     return 0;
 }
 
+/* media to B's unicast RX flow ports is dropped on the wire (a transmitter whose media stops while flowctl/ptp stay up) */
+static int drop_media_to_b(const uint8_t *f, int len)
+{
+    if (len < 42 || f[12] != 0x08 || f[13] != 0x00 || f[23] != 17) return 0;
+    uint16_t dp = (uint16_t)((f[36] << 8) | f[37]);
+    for (int i = 0; i < NRXF; i++) if (B.rx[i].used && !B.rx[i].multicast && B.rx[i].rx_port == dp) return 1;
+    return 0;
+}
+
 static void test_rx_pkts_baseline(void)
 {
     TEST("INF-03: a flow re-created in a used RX slot counts from the slot's packet total, never from 0");
     subs_pair();
     CHECK(sub_subscribe(&B, 0, "01", "FOH-1") == 0 && sub_subscribe(&B, 1, "02", "FOH-1") == 0);
     run(10.0);
-    CHECKF(receiving(&B, 0, 2) == 2, "%d of 2 receiving before the media goes late", receiving(&B, 0, 2));
-    model_stats_t m0, m1;
-    model_get_stats(B.hw, &m0);
-    model_wire_delay(W, late_to_b);
+    CHECKF(receiving(&B, 0, 2) == 2, "%d of 2 receiving before media stops", receiving(&B, 0, 2));
+    model_wire_drop(W, drop_media_to_b);
     char log[65536];
     int orphaned = 0, flaps = 0, cycles = 0, was_unres = 0;
     unsigned long long g0 = 0;
@@ -957,13 +964,57 @@ static void test_rx_pkts_baseline(void)
     }
     cap_end(log, sizeof(log));
     unsigned long long g1 = subs_gen_of(&B);
-    model_get_stats(B.hw, &m1);
     CHECKF(orphaned && count_of(log, "no media") >= 1, "orphaned %d log: %.400s", orphaned, log);
     CHECKF(flaps == 0, "receiving() > 0 in %d of the 100 ms samples after the first orphan (the old slot total taken as media)", flaps);
-    CHECKF(m1.rx_late > m0.rx_late, "rx_late %llu -> %llu", (unsigned long long)m0.rx_late, (unsigned long long)m1.rx_late);
     /* honest cycles: per channel unresolved -> in progress, 2 moves; a fake rx_unicast adds a third */
     CHECKF(cycles >= 1 && g1 - g0 <= 4ull * (unsigned long long)cycles + 4, "subs_gen +%llu over %d re-create cycles",
            g1 - g0, cycles);
+    subs_pair_end();
+}
+
+static void test_rx_late_status(void)
+{
+    TEST("INF-03/05: a stream whose packets all arrive late gets status late, is not orphaned, and recovers");
+    subs_pair();
+    CHECK(sub_subscribe(&B, 0, "01", "FOH-1") == 0 && sub_subscribe(&B, 1, "02", "FOH-1") == 0);
+    run(10.0);
+    CHECKF(receiving(&B, 0, 2) == 2, "%d of 2 receiving before the media goes late", receiving(&B, 0, 2));
+    model_stats_t m0, m1;
+    model_get_stats(B.hw, &m0);
+    unsigned long long g0 = subs_gen_of(&B);
+    model_wire_delay(W, late_to_b);
+    char log[65536], out[16384];
+    cap_begin();
+    run(15.0);
+    cap_end(log, sizeof(log));
+    unsigned long long g1 = subs_gen_of(&B);
+    model_get_stats(B.hw, &m1);
+    CHECK(B.sub[0].status == SUB_LATE && B.sub[1].status == SUB_LATE);
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "status=late") != NULL, "ctl subs missing status=late: %s", out);
+    CHECK(ctl_exec(&B, "status", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "subs_receiving=0\n") != NULL && strstr(out, "rxflows=1\n") != NULL, "status: %s", out);
+    CHECKF(m1.rx_late > m0.rx_late, "rx_late %llu -> %llu", (unsigned long long)m0.rx_late, (unsigned long long)m1.rx_late);
+    CHECKF(count_of(log, "no media") == 0, "all-late stream was orphaned! log: %.400s", log);
+    CHECKF(count_of(log, "arriving late") == 1, "expected 1 late warning, log: %.400s", log);
+    CHECKF(g1 - g0 == 2, "subs_gen +%llu (expected 2 without flapping)", g1 - g0);
+
+    /* Clear the delay: the flow returns to rx_unicast seamlessly */
+    model_wire_delay(W, NULL);
+    run(3.0);
+    CHECKF(receiving(&B, 0, 2) == 2 && flows(&B, 0) == 1, "recovery: rcv=%d flows=%d", receiving(&B, 0, 2), flows(&B, 0));
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0 && strstr(out, "status=rx_unicast") != NULL);
+
+    /* Go late for 4 s, then drop media completely: once late packets stop for > 2 s, orphan as no media */
+    model_wire_delay(W, late_to_b);
+    run(4.0);
+    CHECK(ctl_exec(&B, "subs", out, sizeof(out)) == 0 && strstr(out, "status=late") != NULL);
+    model_wire_delay(W, NULL);
+    model_wire_drop(W, drop_media_to_b);
+    cap_begin();
+    run(8.0);
+    cap_end(log, sizeof(log));
+    CHECKF(count_of(log, "no media") >= 1, "expected no media orphan after late packets stopped, log: %.400s", log);
     subs_pair_end();
 }
 
@@ -1150,6 +1201,7 @@ int main(void)
     test_ctl_subs();
     test_ctl_relay_smoke();
     test_rx_pkts_baseline();
+    test_rx_late_status();
     test_rx_update_gen_and_inflight();
     return t_done("test_inproc");
 }

@@ -533,6 +533,10 @@ static void resolve(port_t *p, uint64_t now)
 
 static void scan(port_t *p, uint64_t now)
 {
+    uint32_t late = port_rd(p->hw, INF_RX_LATE);
+    if (p->rx_late_init && late != p->rx_late_prev) p->rx_late_seen_at = now;
+    p->rx_late_prev = late;
+    p->rx_late_init = 1;
     for (int f = 0; f < NRXF; f++) {
         rxflow_t *r = &p->rx[f];
         if (!r->used) continue;
@@ -559,6 +563,7 @@ static void scan(port_t *p, uint64_t now)
         } else if (pk != r->pkts) {
             r->pkts = pk;
             r->pkts_seen_at = now;
+            r->late_logged = 0;
             uint32_t ip = tbl_read(p->hw, TBL_RXST(f, 0)), sp = tbl_read(p->hw, TBL_RXST(f, 1));
             if (ip != TBL_BAD) r->src_ip = ip;
             if (sp != TBL_BAD) r->src_port = (uint16_t)sp;
@@ -567,17 +572,31 @@ static void scan(port_t *p, uint64_t now)
                 if (k >= 0 && p->sub[k].active && p->sub[k].flow == f)
                     set_status(p, k, r->multicast ? SUB_RX_MULTICAST : SUB_RX_UNICAST);
             }
-        } else if (r->state == 1 && (int64_t)(now - (r->pkts_seen_at ? r->pkts_seen_at : r->created)) > 2000000000LL && (int64_t)(now - r->created) > 6000000000LL) {
-            LOGW("flow %d from %s: no media, its channels are orphaned", f + 1, r->host);
-            for (int k = 0; k < MAX_CH; k++)
-                if (p->sub[k].active && p->sub[k].flow == f) {
-                    char fq[200];
-                    snprintf(fq, sizeof(fq), "%s@%s._netaudio-chan._udp.local", p->sub[k].txch, p->sub[k].txhost);
-                    mdns_forget(p->mdns, fq);
-                    set_status(p, k, SUB_UNRESOLVED);
-                    p->sub[k].next_try = now + 1000000000ull;
+        } else if (r->state == 1) {
+            uint64_t since = r->pkts_seen_at ? r->pkts_seen_at : r->created;
+            int late_active = p->rx_late_seen_at && p->rx_late_seen_at >= r->created &&
+                              (int64_t)(now - p->rx_late_seen_at) <= 2000000000LL;
+            if ((int64_t)(now - since) > 2000000000LL && late_active) {
+                if (!r->late_logged) {
+                    LOGW("flow %d from %s: packets arriving late (hw_rx_late=%u)", f + 1, r->host, late);
+                    r->late_logged = 1;
                 }
-            rx_free(p, f, 1);
+                for (int c = 0; c < r->nch; c++) {
+                    int k = r->col[c];
+                    if (k >= 0 && p->sub[k].active && p->sub[k].flow == f) set_status(p, k, SUB_LATE);
+                }
+            } else if ((int64_t)(now - since) > 2000000000LL && (int64_t)(now - r->created) > 6000000000LL) {
+                LOGW("flow %d from %s: no media, its channels are orphaned", f + 1, r->host);
+                for (int k = 0; k < MAX_CH; k++)
+                    if (p->sub[k].active && p->sub[k].flow == f) {
+                        char fq[200];
+                        snprintf(fq, sizeof(fq), "%s@%s._netaudio-chan._udp.local", p->sub[k].txch, p->sub[k].txhost);
+                        mdns_forget(p->mdns, fq);
+                        set_status(p, k, SUB_UNRESOLVED);
+                        p->sub[k].next_try = now + 1000000000ull;
+                    }
+                rx_free(p, f, 1);
+            }
         }
     }
 }

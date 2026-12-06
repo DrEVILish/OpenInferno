@@ -37,6 +37,7 @@ enum {
     SUB_NONE = 0, SUB_UNRESOLVED = 1, SUB_IN_PROGRESS = 8, SUB_TOO_MANY = 0x14, SUB_TX_FAIL = 0x15,
     SUB_LATENCY = 0x1A,   /* Dante RX status 26, channel latency: the transmitter needs more than our buffer holds */
     SUB_RX_UNICAST = 0x01010009, SUB_RX_MULTICAST = 0x0101000a,
+    SUB_LATE = 0x0101001A,   /* active RX flow whose packets are all arriving late */
 };
 
 typedef struct {
@@ -81,6 +82,7 @@ typedef struct {
     uint32_t src_ip;
     uint16_t src_port;
     uint32_t latency_ns, peer_latency_ns;
+    int      late_logged;
 } rxflow_t;
 
 typedef struct {
@@ -128,6 +130,9 @@ typedef struct port {
     uint16_t fc_seq, info_seq;
     int      fc_sock;                /* our flow-control client port */
     uint64_t next_sub_scan, next_ka, next_heartbeat, next_flow_scan, next_save;
+    uint32_t rx_late_prev;
+    int      rx_late_init;
+    uint64_t rx_late_seen_at;
     int      resolve_now;
     ptp_t   *ptp;
     dclock_t *clk;

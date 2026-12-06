@@ -443,46 +443,61 @@ static void cs2k_steer(dclock_t *d, double target, uint64_t now, double step)
     if (r != d->cs_ratio) { cs2k_write_ratio(d, r); d->last_cs_write = now; }
 }
 
+static double measure_media_err(dclock_t *d)
+{
+    hw_t *h = d->hw;
+    uint32_t sec, ns;
+    dclock_now(d, &sec, &ns);
+    /* Read this port's Inferno media-time mirror rather than clock_base: g_noinf clock ports return 0 at +0x124/+0x128. */
+    uint32_t msec = port_rd(h, INF_MEDIA_SEC), msub = port_rd(h, INF_MEDIA_SUB);
+    uint32_t msec2 = port_rd(h, INF_MEDIA_SEC);
+    if (msec2 != msec) {
+        msec = msec2;
+        msub = port_rd(h, INF_MEDIA_SUB);
+    }
+    double exp_sub = (double)ns * d->c.fs * 1e-9;
+    return (double)(int32_t)(msec - sec) * d->c.fs + ((double)msub - exp_sub);
+}
+
 void dclock_tick(dclock_t *d, uint64_t now)
 {
-    if (!d->c.owner) return;
-    if (!d->loaded) dclock_media_load(d);
-    write_incs(d);
-    /* a follower's audio loop starts when the PTP has held its lock DCLK_SETTLE_NS (a pull-in swings through the lock
-     * window and its servo is still settling there: the loop would drag the desk after it) and the ratio has glided
-     * back to the one it tracked last (the loop takes its reference phase there: none of the glide to pull back) */
-    if (d->wait_lock && d->locked && (int64_t)(now - d->lock_t) >= (int64_t)DCLK_SETTLE_NS && fabs(d->cs_ppm - d->cs_track) < 1e-6) {
-        d->wait_lock = 0;
-        loop_restart(d);
-    }
-    if (now >= d->next_audio) {
-        /* the ratio each mode glides to: a follower's loop output (until the loop starts: the ratio it tracked last), R0
-         * for a leader, the ratio in force in holdover */
-        int follow = d->mode == DCLK_FOLLOWER && !d->wait_lock;
-        double target = d->mode == DCLK_LEADER ? 0.0 : d->mode == DCLK_FOLLOWER && d->wait_lock ? d->cs_track : d->cs_ppm;
-        int loop = d->c.audio_loop && has_dclk(d) && (follow || d->mode == DCLK_LEADER);
-        int acq = d->al.acq;
-        int lead = !loop && d->mode == DCLK_LEADER && !d->failed;
-        if (loop) audio_loop(d, now, &target);
-        else if (lead) lead_trim_glide(d, now);
-        if (!lead) d->trim_glide = 0;   /* a glide cut short (Sync to Dante, source lost) logs a new start next time */
-        /* the acquisition's glide moves the ratio at its own rate; every other move at CS2K_STEP_PPM */
-        double step = loop && follow && (acq || d->al.acq) ? d->al.acq_ppm_s * 0.125 : CS2K_STEP_PPM;
-        if (d->c.cs2k) cs2k_steer(d, target, now, step);
-        if (loop && follow) d->cs_track = d->cs_ppm;
-        if (loop && follow && !d->al.acq) d->acquired = 1;
-        d->next_audio = now + DCLK_PERIOD_NS;
+    if (d->c.owner) {
+        if (!d->loaded) dclock_media_load(d);
+        write_incs(d);
+        /* a follower's audio loop starts when the PTP has held its lock DCLK_SETTLE_NS (a pull-in swings through the lock
+         * window and its servo is still settling there: the loop would drag the desk after it) and the ratio has glided
+         * back to the one it tracked last (the loop takes its reference phase there: none of the glide to pull back) */
+        if (d->wait_lock && d->locked && (int64_t)(now - d->lock_t) >= (int64_t)DCLK_SETTLE_NS && fabs(d->cs_ppm - d->cs_track) < 1e-6) {
+            d->wait_lock = 0;
+            loop_restart(d);
+        }
+        if (now >= d->next_audio) {
+            /* the ratio each mode glides to: a follower's loop output (until the loop starts: the ratio it tracked last), R0
+             * for a leader, the ratio in force in holdover */
+            int follow = d->mode == DCLK_FOLLOWER && !d->wait_lock;
+            double target = d->mode == DCLK_LEADER ? 0.0 : d->mode == DCLK_FOLLOWER && d->wait_lock ? d->cs_track : d->cs_ppm;
+            int loop = d->c.audio_loop && has_dclk(d) && (follow || d->mode == DCLK_LEADER);
+            int acq = d->al.acq;
+            int lead = !loop && d->mode == DCLK_LEADER && !d->failed;
+            if (loop) audio_loop(d, now, &target);
+            else if (lead) lead_trim_glide(d, now);
+            if (!lead) d->trim_glide = 0;   /* a glide cut short (Sync to Dante, source lost) logs a new start next time */
+            /* the acquisition's glide moves the ratio at its own rate; every other move at CS2K_STEP_PPM */
+            double step = loop && follow && (acq || d->al.acq) ? d->al.acq_ppm_s * 0.125 : CS2K_STEP_PPM;
+            if (d->c.cs2k) cs2k_steer(d, target, now, step);
+            if (loop && follow) d->cs_track = d->cs_ppm;
+            if (loop && follow && !d->al.acq) d->acquired = 1;
+            d->next_audio = now + DCLK_PERIOD_NS;
+        }
     }
     if (now >= d->next_check) {
-        /* the media clock against the time of day x fs */
-        hw_t *h = d->hw;
-        uint32_t sec, ns;
-        dclock_now(d, &sec, &ns);
-        uint32_t msec = hw_rd(h, h->clock_base + INF_MEDIA_SEC), msub = hw_rd(h, h->clock_base + INF_MEDIA_SUB);
-        double exp_sub = (double)ns * d->c.fs * 1e-9;
-        double err = (double)(int32_t)(msec - sec) * d->c.fs + ((double)msub - exp_sub);
+        /* Measure drift for both owner and non-owner; only the owner may reload the desk clock. */
+        double err = measure_media_err(d);
         d->st.media_err = err;
-        if (fabs(err) > 2.0) { LOGI("media clock %.1f samples off the time of day: reloading", err); dclock_media_load(d); }
+        if (d->c.owner && fabs(err) > 2.0) {
+            LOGI("media clock %.1f samples off the time of day: reloading", err);
+            dclock_media_load(d);
+        }
         d->next_check = now + 1000000000ull;
     }
 }

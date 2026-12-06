@@ -5,6 +5,7 @@
  * Licence: GPL-3.0-or-later. */
 #include "test.h"
 #include "../src/clock.h"
+#include "../src/ctl.h"
 #include "../src/daemon.h"
 #include "../src/fpga_model.h"
 #include "../src/ptp.h"
@@ -21,6 +22,7 @@ typedef struct {
     hw_t     h;
     hw_t    *inner;
     uint64_t wr_count;
+    uint64_t clk_wr_count;
 } wr_watch_t;
 
 static uint32_t w_rd(hw_t *h, uint32_t a)
@@ -28,10 +30,19 @@ static uint32_t w_rd(hw_t *h, uint32_t a)
     wr_watch_t *w = (wr_watch_t *)h;
     return w->inner->ops->rd(w->inner, a);
 }
+static int is_clock_reg(uint32_t a, uint32_t base)
+{
+    if (a < base || a >= base + 0x400) return 0;
+    uint32_t o = a - base;
+    return o == AOIP_PTP_INCR || o == AOIP_MEDIA_INC || (o >= AOIP_SET_SEC_HI && o <= AOIP_CLOCK_CMD) ||
+           o == INF_MEDIA_FS || o == INF_SET_MSEC || o == INF_SET_MSUB;
+}
+
 static void w_wr(hw_t *h, uint32_t a, uint32_t v)
 {
     wr_watch_t *w = (wr_watch_t *)h;
     w->wr_count++;
+    if (is_clock_reg(a, h->port_base) || is_clock_reg(a, h->clock_base)) w->clk_wr_count++;
     w->inner->ops->wr(w->inner, a, v);
 }
 static int  w_fd(hw_t *h) { wr_watch_t *w = (wr_watch_t *)h; return w->inner->ops->pollfd(w->inner); }
@@ -63,7 +74,7 @@ static void run_case(const char *label, int noinf, int owner, int want_rc)
 
     wr_watch_t w = {
         { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w },
-        inner, 0
+        inner, 0, 0
     };
     port_t P;
     port_defaults(&P);
@@ -96,6 +107,70 @@ static void run_case(const char *label, int noinf, int owner, int want_rc)
     w.h.ops->close(&w.h);
 }
 
+
+static void test_nonowner_media_err(void)
+{
+    printf("- CLK-01/02: non-owner measures media_err every 1 s (no loads, no clock writes)\n");
+    model_cfg_t m;
+    memset(&m, 0, sizeof(m));
+    m.id = 1; m.maxlat = 1;
+    m.port_base = 0x6000; m.clock_base = 0x1000;
+    m.dclk_base = m.cs2k_base = 0xFFFFFFFFu;
+    m.phy_fd = -1; m.tod_start_ns = 20177ull * 1000000000ull;
+    m.iobuild = 32; m.clock_noinf = 1;
+    hw_t *inner = model_open(&m);
+    wr_watch_t w = {
+        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w },
+        inner, 0, 0
+    };
+    port_t P;
+    port_defaults(&P);
+    P.n = 5; P.mac[5] = 0x06;
+    portd_opts_t o = { 0, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&P, &w.h, &o) == 0);
+    for (int i = 0; i < 100; i++) { vt += 10000000ull; port_tick(&P, vt); }   /* 1 s warmup */
+    uint64_t clk_wr0 = w.clk_wr_count;
+    for (int i = 0; i < 2000; i++) { vt += 1000000000ull; port_tick(&P, vt); }   /* 2000 s @ +0.096 ppm => ~+9.2 samples */
+    dclock_stats_t c;
+    dclock_get_stats(P.clk, &c);
+    char out[16384];
+    CHECK(ctl_exec(&P, "status", out, sizeof(out)) == 0);
+    printf("  noinf=1 non-owner after 2000 s: media_loads %llu media_err %.2f clk_writes +%llu\n",
+           (unsigned long long)c.media_loads, c.media_err, (unsigned long long)(w.clk_wr_count - clk_wr0));
+    CHECKF(c.media_err > 5.0 && c.media_err < 15.0, "expected ~+9.2 samples drift, got %.2f", c.media_err);
+    CHECKF(c.media_loads == 0 && w.clk_wr_count == clk_wr0, "non-owner loads=%llu clk_writes=+%llu",
+           (unsigned long long)c.media_loads, (unsigned long long)(w.clk_wr_count - clk_wr0));
+    CHECKF(strstr(out, "media_err=0.00\n") == NULL && strstr(out, "media_err=") != NULL, "status: %s", out);
+    portd_stop(&P);
+    w.h.ops->close(&w.h);
+
+    /* Case 2: clock_noinf = 0, owner = 0, tod_start_ns = 10 s while media_sec starts at 0 */
+    memset(&m, 0, sizeof(m));
+    m.id = 1; m.maxlat = 1;
+    m.port_base = 0x6000; m.clock_base = 0x1000;
+    m.dclk_base = m.cs2k_base = 0xFFFFFFFFu;
+    m.phy_fd = -1; m.tod_start_ns = 10ull * 1000000000ull;
+    m.clock_noinf = 0;
+    inner = model_open(&m);
+    wr_watch_t w2 = {
+        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w2 },
+        inner, 0, 0
+    };
+    port_defaults(&P);
+    P.n = 5; P.mac[5] = 0x06;
+    CHECK(portd_start(&P, &w2.h, &o) == 0);
+    clk_wr0 = w2.clk_wr_count;
+    for (int i = 0; i < 3; i++) { vt += 1000000000ull; port_tick(&P, vt); }
+    dclock_get_stats(P.clk, &c);
+    printf("  noinf=0 non-owner offset: media_loads %llu media_err %.2f clk_writes +%llu\n",
+           (unsigned long long)c.media_loads, c.media_err, (unsigned long long)(w2.clk_wr_count - clk_wr0));
+    CHECKF(c.media_err < -400000.0, "expected ~-480000 samples, got %.2f", c.media_err);
+    CHECKF(c.media_loads == 0 && w2.clk_wr_count == clk_wr0, "non-owner loads=%llu clk_writes=+%llu",
+           (unsigned long long)c.media_loads, (unsigned long long)(w2.clk_wr_count - clk_wr0));
+    portd_stop(&P);
+    w2.h.ops->close(&w2.h);
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -104,5 +179,6 @@ int main(void)
     run_case("CLK-01/02: leader + --owner, g_noinf clock port (b32 / octet-15) refused read-only", 1, 1, -1);
     run_case("CLK-01/02: non-owner on g_noinf clock port still allowed", 1, 0, 0);
     run_case("CLK-01/02: leader + --owner, g_noinf clock port with OMS1 shim at +0x1FC allowed", 2, 1, 0);
+    test_nonowner_media_err();
     return t_done("test_b32_owner");
 }

@@ -73,7 +73,8 @@ typedef struct {
     int16_t  pend_col[MAXFCH];
     int      pend_nch;
     int      per;                    /* the most channels this flow may carry */
-    uint32_t pkts;
+    uint32_t pkts, pkts_base;
+    int      pkts_set;
     uint64_t pkts_seen_at, created, next_ka, req_at;
     uint16_t req_seq;
     int      req_tries;

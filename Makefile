@@ -43,7 +43,7 @@ $(foreach c,$(CAP_XFAIL),$(B)/tb_infcap_$(c).log): $(B)/%.log: $(B)/%.vvp
 	@grep -q 'samples lost [1-9]' $@ || { echo "FAIL $*: failed, but not by losing samples"; exit 1; }
 	@grep -q 'rx_late_part [1-9][0-9]* matches' $@ || { echo "FAIL $*: RX_LATE_PART does not show the lost samples"; exit 1; }
 	@echo "XFAIL $*: $$(grep -o 'dropped late .*' $@)"
-EXTRA_BENCHES := tb_inferno_staging tb_inferno_short_after_long tb_inferno_pace tb_inferno_lengths tb_rmii tb_ptp tb_ptp_servo tb_fs_phase
+EXTRA_BENCHES := tb_inferno_staging tb_inferno_short_after_long tb_inferno_pace tb_inferno_lengths tb_rmii tb_ptp tb_ptp_servo tb_ptp_strobe tb_fs_phase
 $(addprefix $(B)/,$(addsuffix .vvp,$(EXTRA_BENCHES))): $(B)/%.vvp: tb/%.v $(wildcard rtl/*) | $(B)
 	iverilog -g2005 -Irtl -Itb -s $* -o $@ $< $(RTL) rtl/ptp_clock.v rtl/fs_phase.v
 sim: $(addprefix $(B)/,$(addsuffix .log,$(EXTRA_BENCHES))) $(B)/tb_inferno.log $(foreach c,$(CAP) $(CAP_XFAIL),$(B)/tb_infcap_$(c).log)

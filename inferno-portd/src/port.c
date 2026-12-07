@@ -9,6 +9,7 @@
 #include "regs.h"
 #include "util.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -333,6 +334,24 @@ void port_rename_rx(port_t *p, int k, const char *name)
     p->any_changed = 1;
 }
 
+/* CLK-01/02: a non-owner cannot reload the media clock, so it warns (on the change, then once a minute) and flags ctl
+ * status while its error is over the subscriptions' margin, (latency - fpp) / 2 samples */
+static void drift_check(port_t *p, uint64_t now)
+{
+    dclock_stats_t c;
+    dclock_get_stats(p->clk, &c);
+    double margin = (port_offset_frames(p) - port_auto_fpp(p)) / 2.0;
+    int over = fabs(c.media_err) > margin;
+    if (over && (!p->drift_alarm || now - p->drift_warn_at >= 60000000000ull)) {
+        LOGW("media clock %.1f samples off the time of day, over the %.1f-sample subscription margin (not the clock owner: "
+             "no reload)", c.media_err, margin);
+        p->drift_warn_at = now;
+    } else if (!over && p->drift_alarm) {
+        LOGI("media clock %.1f samples off the time of day: back inside the %.1f-sample margin", c.media_err, margin);
+    }
+    p->drift_alarm = over;
+}
+
 void port_tick(port_t *p, uint64_t now)
 {
     if (p->last_tick && now - p->last_tick > p->tick_gap_max) p->tick_gap_max = now - p->last_tick;
@@ -361,6 +380,7 @@ void port_tick(port_t *p, uint64_t now)
         }
     }
     if (p->clk) dclock_tick(p->clk, now);
+    if (p->clk && !dclock_owner(p->clk)) drift_check(p, now);
     if (p->relay) relay_poll(p->relay, now);
     if (p->dirty && p->state_path[0] && now >= p->next_save) {
         if (settings_save(p) == 0) p->dirty = 0;

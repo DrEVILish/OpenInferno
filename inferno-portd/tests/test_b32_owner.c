@@ -14,6 +14,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint64_t vt = 5000000000ull;
 static uint64_t vnow(void) { return vt; }
@@ -171,6 +172,98 @@ static void test_nonowner_media_err(void)
     w2.h.ops->close(&w2.h);
 }
 
+/* stderr (LOG_WARN and up) of a block: log_begin(); ...; log_end(buf) */
+static FILE *log_tf; static int log_fd = -1;
+static void log_begin(void) { fflush(stderr); log_tf = tmpfile(); log_fd = dup(2); if (log_tf) dup2(fileno(log_tf), 2); }
+static const char *log_end(char *buf, size_t sz)
+{
+    fflush(stderr); buf[0] = 0;
+    if (log_fd >= 0) { dup2(log_fd, 2); close(log_fd); log_fd = -1; }
+    if (log_tf) { rewind(log_tf); size_t n = fread(buf, 1, sz - 1, log_tf); buf[n] = 0; fclose(log_tf); log_tf = NULL; }
+    return buf;
+}
+static int count(const char *s, const char *needle)
+{
+    int n = 0;
+    for (; (s = strstr(s, needle)) != NULL; s++) n++;
+    return n;
+}
+
+/* secs model seconds in 1 s ticks: *err, and the WARN log of the run */
+static void drift_run(port_t *P, int secs, double *err, char *log, size_t lsz)
+{
+    log_begin();
+    for (int i = 0; i < secs; i++) { vt += 1000000000ull; port_tick(P, vt); }
+    log_end(log, lsz);
+    dclock_stats_t c;
+    dclock_get_stats(P->clk, &c);
+    *err = c.media_err;
+}
+
+static void test_nonowner_drift_alarm(void)
+{
+    printf("- CLK-01/02: non-owner warns + flags when media_err leaves the (latency - fpp)/2 subscription margin\n");
+    model_cfg_t m;
+    memset(&m, 0, sizeof(m));
+    m.id = 1; m.maxlat = 1;
+    m.port_base = 0x6000; m.clock_base = 0x1000;
+    m.dclk_base = m.cs2k_base = 0xFFFFFFFFu;
+    m.phy_fd = -1; m.tod_start_ns = 20177ull * 1000000000ull;
+    m.iobuild = 32; m.clock_noinf = 1;   /* b32 / octet-15: MEDIA_INC at reset, +0.096 ppm */
+    hw_t *h = model_open(&m);
+    port_t P;
+    port_defaults(&P);
+    P.n = 5; P.mac[5] = 0x06;   /* 0.5 ms at 48 kHz: 24 frames, fpp 8 -> margin 8 samples */
+    portd_opts_t o = { 0, 0, 0, 0, 0, PTP_ROLE_OFF, 0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&P, h, &o) == 0);
+    static char log[65536], out[16384];
+    double err;
+    drift_run(&P, 1000, &err, log, sizeof(log));   /* ~+4.6 samples: inside */
+    CHECK(ctl_exec(&P, "status", out, sizeof(out)) == 0);
+    printf("  1000 s: media_err %.2f, warnings %d\n", err, count(log, "subscription margin"));
+    CHECKF(err > 2.0 && err < 8.0, "media_err %.2f, want inside the 8-sample margin", err);
+    CHECKF(count(log, "subscription margin") == 0, "warned inside the margin: %s", log);
+    CHECKF(strstr(out, "media_drift_alarm=0\n") != NULL, "status inside the margin: %s", out);
+    drift_run(&P, 1000, &err, log, sizeof(log));   /* ~+9.2 samples: out (crosses at ~1740 s) */
+    CHECK(ctl_exec(&P, "status", out, sizeof(out)) == 0);
+    int nw = count(log, "subscription margin");
+    printf("  2000 s: media_err %.2f, warnings %d\n", err, nw);
+    CHECKF(err > 8.0, "media_err %.2f, want over the 8-sample margin", err);
+    CHECKF(nw >= 1 && nw <= 1 + 300 / 60, "warnings %d (one on the change + one a minute at most): %s", nw, log);
+    CHECKF(strstr(out, "media_drift_alarm=1\n") != NULL, "status over the margin: %s", out);
+    drift_run(&P, 130, &err, log, sizeof(log));   /* still over: the reminder, once a minute */
+    nw = count(log, "subscription margin");
+    printf("  +130 s: media_err %.2f, reminders %d\n", err, nw);
+    CHECKF(nw == 2, "reminders %d in 130 s, want 2 (one a minute): %s", nw, log);
+    /* 1 ms (48 frames, fpp 16): margin 16 samples, the same error is back inside */
+    CHECK(ctl_exec(&P, "latency 1", out, sizeof(out)) == 0);
+    drift_run(&P, 5, &err, log, sizeof(log));
+    CHECK(ctl_exec(&P, "status", out, sizeof(out)) == 0);
+    CHECKF(count(log, "subscription margin") == 0, "warned after the margin grew: %s", log);
+    CHECKF(strstr(out, "media_drift_alarm=0\n") != NULL, "status not cleared: %s", out);
+    portd_stop(&P);
+    h->ops->close(h);
+
+    printf("- CLK-01/02: the owner never raises the drift alarm\n");
+    memset(&m, 0, sizeof(m));
+    m.id = 1; m.maxlat = 1;
+    m.port_base = 0x6000; m.clock_base = 0x1000;
+    m.dclk_base = m.cs2k_base = 0xFFFFFFFFu;
+    m.phy_fd = -1; m.tod_start_ns = 20177ull * 1000000000ull;
+    m.iobuild = 32; m.clock_noinf = 0;
+    h = model_open(&m);
+    port_defaults(&P);
+    P.n = 5; P.mac[5] = 0x06;
+    portd_opts_t oo = { 1, 0, 0, 0, 0, PTP_ROLE_LEADER, 0, -2, 0, 0, 0, 0 };
+    CHECK(portd_start(&P, h, &oo) == 0);
+    drift_run(&P, 2000, &err, log, sizeof(log));
+    CHECK(ctl_exec(&P, "status", out, sizeof(out)) == 0);
+    CHECKF(count(log, "subscription margin") == 0, "owner warned: %s", log);
+    CHECKF(strstr(out, "media_drift_alarm=1") == NULL, "owner flagged: %s", out);
+    portd_stop(&P);
+    h->ops->close(h);
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -180,5 +273,6 @@ int main(void)
     run_case("CLK-01/02: non-owner on g_noinf clock port still allowed", 1, 0, 0);
     run_case("CLK-01/02: leader + --owner, g_noinf clock port with OMS1 shim at +0x1FC allowed", 2, 1, 0);
     test_nonowner_media_err();
+    test_nonowner_drift_alarm();
     return t_done("test_b32_owner");
 }

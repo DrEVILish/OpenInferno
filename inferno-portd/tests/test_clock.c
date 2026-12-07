@@ -744,6 +744,148 @@ static void test_leader_skip_listening(void)
     teardown();
 }
 
+
+static void inject_udp(net_t *dst, uint32_t sip, uint16_t sport, uint32_t dip, uint16_t dport,
+                       const uint8_t *pl, int plen, uint32_t ts_sec, uint32_t ts_ns)
+{
+    uint8_t f[1514];
+    int tot = 28 + plen;
+    memset(f, 0, (size_t)(14 + tot));
+    if ((dip >> 28) == 0xE) {
+        f[0] = 0x01; f[1] = 0x00; f[2] = 0x5E;
+        f[3] = (uint8_t)((dip >> 16) & 0x7F); f[4] = (uint8_t)(dip >> 8); f[5] = (uint8_t)dip;
+    } else {
+        memcpy(f, net_mac(dst), 6);
+    }
+    f[6] = 0x02; f[11] = 0x99;
+    f[12] = 0x08; f[13] = 0x00;
+    uint8_t *ip = f + 14;
+    ip[0] = 0x45;
+    put16(ip + 2, (uint16_t)tot);
+    ip[8] = 1; ip[9] = 17;
+    put32(ip + 12, sip); put32(ip + 16, dip);
+    put16(ip + 10, inet_csum(ip, 20, 0));
+    uint8_t *u = ip + 20;
+    put16(u, sport); put16(u + 2, dport); put16(u + 4, (uint16_t)(8 + plen));
+    memcpy(u + 8, pl, (size_t)plen);
+    stamp_t ts = { ts_sec, ts_ns };
+    net_input(dst, f, 14 + tot, &ts);
+}
+
+static void build_ptp_sync(uint8_t *b, const uint8_t uuid[6], uint16_t seq, uint16_t flags, uint32_t sec, uint32_t ns)
+{
+    ptp1_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.subdomain, "_DFLT", 5);
+    h.msgtype = 1; h.comm = 1;
+    memcpy(h.uuid, uuid, 6);
+    h.port = 1; h.seq = seq; h.control = PTP1_SYNC; h.flags = flags;
+    ptp1_sync_t sy;
+    memset(&sy, 0, sizeof(sy));
+    sy.sec = sec; sy.ns = ns;
+    sy.gm.comm = 1; memcpy(sy.gm.uuid, uuid, 6); sy.gm.port = 1; sy.gm.seq = seq;
+    sy.gm.stratum = 4; memcpy(sy.gm.ident, "DFLT", 4); sy.gm.variance = (int16_t)0xF060; sy.gm.preferred = 1;
+    sy.sync_interval = -2; sy.local_variance = (int16_t)0xF060; sy.local_stratum = 4;
+    memcpy(sy.local_ident, "DFLT", 4); sy.parent_comm = 1; memcpy(sy.parent_uuid, uuid, 6); sy.parent_port = 1;
+    ptp1_put_sync(b, &h, &sy);
+}
+
+static void test_ptp_leader_pin_ip_twostep(void)
+{
+    char log[8192];
+    ptp_stats_t sb0, sb1;
+    dclock_stats_t cs0, cs1;
+
+    /* 1. Wrong source IP carrying leader UUID must not refresh last_leader_rx */
+    TEST("CLK-03/04: Sync with leader UUID from wrong IP is rejected (source loss still fires HOLDOVER)");
+    setup(0, -2);
+    settle();
+    uint32_t ip_a = net_ip(A.net), spoof_ip = ip_a ^ 1u;
+    ptp_set_role(A.ptp, PTP_ROLE_OFF, 0);
+    clk_log_begin();
+    for (uint16_t seq = 1; seq <= 22; seq++) {
+        uint32_t sec, nsec;
+        dclock_now(B.clk, &sec, &nsec);
+        uint8_t b[124];
+        build_ptp_sync(b, A.mac, seq, PTP1_FLAG_ASSIST, sec, nsec);
+        inject_udp(B.net, spoof_ip, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, b, 124, sec, nsec);
+        run(0.25);
+    }
+    clk_log_end(log, sizeof(log));
+    dclock_get_stats(B.clk, &cs1);
+    CHECKF(dclock_mode(B.clk) == DCLK_HOLDOVER && !cs1.locked,
+           "spoofed IP Sync kept follower from HOLDOVER: mode=%d locked=%d", dclock_mode(B.clk), cs1.locked);
+    CHECKF(count_substr(log, "wrong IP") == 1, "expected 1 rate-limited wrong-IP warning, log: %s", log);
+    teardown();
+
+    /* 2. Flipped two-step flag from real leader IP must be ignored without corrupting locked servo */
+    TEST("CLK-03/04: one-step Sync spoof from leader IP with flipped two-step flag is ignored; Follow_Up/Delay_Resp from wrong IP rejected");
+    setup(0, -2);
+    settle();
+    ip_a = net_ip(A.net);
+    spoof_ip = ip_a ^ 1u;
+    ptp_get_stats(B.ptp, &sb0);
+    dclock_get_stats(B.clk, &cs0);
+    clk_log_begin();
+    for (uint16_t seq = 1; seq <= 20; seq++) {
+        uint32_t sec, nsec;
+        dclock_now(A.clk, &sec, &nsec);
+        uint8_t b[124];
+        /* flags=0 flips two-step, sec+10 would push follower into step-holdover if accepted */
+        build_ptp_sync(b, A.mac, seq, 0, sec + 10, nsec);
+        inject_udp(B.net, ip_a, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, b, 124, sec, nsec);
+
+        /* Also inject spoofed Follow_Up and Delay_Resp from wrong IP */
+        ptp1_hdr_t fh;
+        memset(&fh, 0, sizeof(fh));
+        memcpy(fh.subdomain, "_DFLT", 5); fh.msgtype = 2; fh.comm = 1;
+        memcpy(fh.uuid, A.mac, 6); fh.port = 1; fh.seq = seq; fh.control = PTP1_FOLLOW_UP;
+        ptp1_fup_t fu = { seq, sec + 10, nsec };
+        uint8_t fb[52];
+        ptp1_put_followup(fb, &fh, &fu);
+        inject_udp(B.net, spoof_ip, PTP1_GENERAL, PTP1_GROUP, PTP1_GENERAL, fb, 52, sec, nsec);
+
+        run(0.25);
+    }
+    uint64_t fups_before = 0;
+    ptp_get_stats(B.ptp, &sb0);
+    fups_before = sb0.fups_rx;
+    uint64_t dresp_before = sb0.dresp_rx;
+    {
+        uint32_t sec, nsec;
+        dclock_now(A.clk, &sec, &nsec);
+        ptp1_hdr_t fh;
+        memset(&fh, 0, sizeof(fh));
+        memcpy(fh.subdomain, "_DFLT", 5); fh.msgtype = 2; fh.comm = 1;
+        memcpy(fh.uuid, A.mac, 6); fh.port = 1; fh.seq = 1; fh.control = PTP1_FOLLOW_UP;
+        ptp1_fup_t fu = { 1, sec + 10, nsec };
+        uint8_t fb[52];
+        ptp1_put_followup(fb, &fh, &fu);
+        inject_udp(B.net, spoof_ip, PTP1_GENERAL, PTP1_GROUP, PTP1_GENERAL, fb, 52, sec, nsec);
+
+        fh.control = PTP1_DELAY_RESP;
+        ptp1_dresp_t dr = { sec, nsec, 1, { 0 }, 1, 1 };
+        memcpy(dr.req_uuid, B.mac, 6);
+        uint8_t db[60];
+        ptp1_put_delay_resp(db, &fh, &dr);
+        inject_udp(B.net, spoof_ip, PTP1_GENERAL, PTP1_GROUP, PTP1_GENERAL, db, 60, sec, nsec);
+    }
+    clk_log_end(log, sizeof(log));
+    ptp_get_stats(B.ptp, &sb1);
+    dclock_get_stats(B.clk, &cs1);
+    CHECKF(dclock_mode(B.clk) == DCLK_FOLLOWER && cs1.locked && sb1.servo_state == SERVO_LOCKED &&
+           fabs(sb1.offset_ns) < 100.0 && cs1.steps == cs0.steps,
+           "flipped two-step hurt servo: mode=%d locked=%d servo=%d off=%.0f steps=%llu->%llu",
+           dclock_mode(B.clk), cs1.locked, sb1.servo_state, sb1.offset_ns,
+           (unsigned long long)cs0.steps, (unsigned long long)cs1.steps);
+    CHECKF(count_substr(log, "flipped two-step flag") == 1, "expected 1 rate-limited flag warning, log: %s", log);
+    CHECKF(sb1.fups_rx == fups_before && sb1.dresp_rx == dresp_before,
+           "wrong-IP general msg accepted: fups %llu->%llu dresp %llu->%llu",
+           (unsigned long long)fups_before, (unsigned long long)sb1.fups_rx,
+           (unsigned long long)dresp_before, (unsigned long long)sb1.dresp_rx);
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -760,6 +902,7 @@ int main(void)
     test_delay_resp_bound();
     test_ptp_leader_pin_and_sticky();
     test_leader_skip_listening();
+    test_ptp_leader_pin_ip_twostep();
     /* the PRO1's default: the glide at the loop's 5 ppm/s (the phase moves with it), then locked */
     test_acquisition(50.0, 0, 12.0, 30.0, 13.0, 12);
     test_acquisition(-50.0, 0, 12.0, 30.0, 13.0, 12);

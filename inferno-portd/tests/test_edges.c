@@ -859,6 +859,83 @@ static void test_distinct_discovery_clients(void)
     mdns_free(m); net_free(n); h->ops->close(h);
 }
 
+
+static void inject_info_req(uint32_t sip, uint8_t op3)
+{
+    uint8_t frame[14 + 28 + 32];
+    memset(frame, 0, sizeof(frame));
+    uint32_t dip = IP4(224, 0, 0, 231);
+    frame[0] = 0x01; frame[1] = 0x00; frame[2] = 0x5E;
+    frame[3] = 0x00; frame[4] = 0x00; frame[5] = 231;
+    frame[6] = 0x02; frame[11] = 0x99;
+    frame[12] = 0x08; frame[13] = 0x00;
+    uint8_t *ip = frame + 14;
+    ip[0] = 0x45; put16(ip + 2, 28 + 32); ip[8] = 64; ip[9] = 17;
+    put32(ip + 12, sip); put32(ip + 16, dip);
+    put16(ip + 10, inet_csum(ip, 20, 0));
+    uint8_t *u = ip + 20;
+    put16(u, 45000); put16(u + 2, INFO_PORT); put16(u + 4, 8 + 32);
+    uint8_t *m = u + 8;
+    put16(m, 0xffff); put16(m + 2, 32);
+    m[24] = 0x07; m[25] = 0x2a; m[26] = 0x00; m[27] = op3;
+    stamp_t ts = { 0 };
+    net_input(p.net, frame, (int)sizeof(frame), &ts);
+}
+
+static void test_info_rate_limit(void)
+{
+    TEST("INF-03/CLK-03: UDP 8700 ignores off-link requests and rate-limits local floods without dropping PTP");
+    setup();
+    for (int i = 0; i < 60; i++) { now += 100000000ull; port_tick(&p, now); }
+    net_stats_t s0, s1, s2, s3;
+    net_get_stats(p.net, &s0);
+
+    int saved_lvl = g_log_level;
+    g_log_level = LOG_WARN;
+    fflush(stderr);
+    FILE *tf = tmpfile(); int sfd = dup(2);
+    if (tf) dup2(fileno(tf), 2);
+
+    /* 1. Off-link source rejected with 0 replies */
+    inject_info_req(IP4(10, 20, 30, 40), 0xc1);
+    net_get_stats(p.net, &s1);
+    CHECKF(s1.udp_tx == s0.udp_tx, "off-link 8700 request answered: udp_tx %llu -> %llu",
+           (unsigned long long)s0.udp_tx, (unsigned long long)s1.udp_tx);
+
+    /* 2. All 4 discovery opcodes from local subnet succeed back-to-back */
+    static const uint8_t ops[4] = { 0x61, 0xc1, 0x13, 0x77 };
+    for (int i = 0; i < 4; i++) inject_info_req(IP4(192, 0, 2, 50), ops[i]);
+    net_get_stats(p.net, &s1);
+    CHECKF(s1.udp_tx - s0.udp_tx == 4, "4 local info opcodes got %llu replies",
+           (unsigned long long)(s1.udp_tx - s0.udp_tx));
+
+    /* 3. Flood 200 local requests within 100 ms: capped at <= 16 total in 1 s window, zero net drops */
+    for (int i = 0; i < 200; i++) {
+        inject_info_req(IP4(192, 0, 2, 50), 0xc1);
+        if (i % 10 == 0) { now += 5000000ull; port_tick(&p, now); }
+    }
+    net_get_stats(p.net, &s2);
+    CHECKF(s2.udp_tx - s0.udp_tx <= 16, "8700 flood unbounded: %llu replies in 100 ms",
+           (unsigned long long)(s2.udp_tx - s0.udp_tx));
+    CHECKF(s2.drops == s0.drops, "net_drops %llu -> %llu", (unsigned long long)s0.drops, (unsigned long long)s2.drops);
+
+    /* 4. After 1.1 s, next local request succeeds again */
+    now += 1100000000ull;
+    port_tick(&p, now);
+    net_get_stats(p.net, &s2);
+    inject_info_req(IP4(192, 0, 2, 50), 0xc1);
+    net_get_stats(p.net, &s3);
+    CHECKF(s3.udp_tx == s2.udp_tx + 1, "post-window 8700 request failed: %llu -> %llu",
+           (unsigned long long)s2.udp_tx, (unsigned long long)s3.udp_tx);
+
+    fflush(stderr); dup2(sfd, 2); close(sfd);
+    g_log_level = saved_lvl;
+    char log[4096] = { 0 };
+    if (tf) { rewind(tf); size_t nr = fread(log, 1, sizeof(log) - 1, tf); log[nr] = 0; fclose(tf); }
+    CHECKF(strstr(log, "rate-limited UDP 8700") != NULL, "missing rate-limit log: %s", log);
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = LOG_ERR; g_now_ns = vnow;
@@ -875,5 +952,6 @@ int main(void)
     test_mcast_format_bounds();
     test_arc_tx_flow_labels();
     test_unknown_opcode();
+    test_info_rate_limit();
     return t_done("test_edges");
 }

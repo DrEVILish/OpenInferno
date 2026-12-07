@@ -130,6 +130,8 @@ typedef struct port {
     uint16_t fc_seq, info_seq;
     int      fc_sock;                /* our flow-control client port */
     uint64_t next_sub_scan, next_ka, next_heartbeat, next_flow_scan, next_save;
+    uint64_t info_rl_win, info_rl_log, info_offlink_log;
+    int      info_rl_cnt;
     uint32_t rx_late_prev;
     int      rx_late_init;
     uint64_t rx_late_seen_at;

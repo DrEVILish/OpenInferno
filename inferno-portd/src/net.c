@@ -89,6 +89,14 @@ uint32_t net_ip(const net_t *n) { return n->ready ? n->ip : 0; }
 uint32_t net_mask(const net_t *n) { return n->mask; }
 uint32_t net_gw(const net_t *n) { return n->gw; }
 const uint8_t *net_mac(const net_t *n) { return n->mac; }
+
+int net_is_local(const net_t *n, uint32_t ip)
+{
+    if (!n->ready || !ip || ip == 0xFFFFFFFFu || (ip >> 28) == 0xE || (ip >> 24) == 127) return 0;
+    if (!n->mask) return 0;
+    if (n->mask != 0xFFFFFFFFu && (ip | n->mask) == 0xFFFFFFFFu) return 0;
+    return (ip & n->mask) == (n->ip & n->mask);
+}
 void net_set_txstamp_cb(net_t *n, txstamp_cb cb, void *ctx) { n->tscb = cb; n->tsctx = ctx; }
 void net_get_stats(const net_t *n, net_stats_t *s) { *s = n->st; }
 

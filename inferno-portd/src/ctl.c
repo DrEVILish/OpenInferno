@@ -22,6 +22,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -29,6 +30,17 @@
 #include <unistd.h>
 
 int settings_apply_line(port_t *p, const char *line, int at_start);
+
+static int parse_long(const char *s, long *out)
+{
+    if (!s || !*s) return -1;
+    errno = 0;
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end) return -1;
+    *out = v;
+    return 0;
+}
 
 static void outf(char *out, size_t sz, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void outf(char *out, size_t sz, const char *fmt, ...)
@@ -208,35 +220,42 @@ int ctl_exec(port_t *p, const char *line, char *out, size_t sz)
         outf(out, sz, "err bad relay command\n"); return -1;
     }
     if (!strcmp(cmd, "colsrc") && n >= 2) {
-        /* model only: which transmitter column column k plays */
-        int k = atoi(a) - 1, id, col;
-        port_wr(p->hw, INF_MODEL_COLSRC, (uint32_t)k);
+        /* model only: which transmitter column k plays */
+        if (!p->hw || !p->hw->is_model) { outf(out, sz, "err model only\n"); return -1; }
+        long k;
+        if (parse_long(a, &k) || k < 1 || k > MAX_CH) { outf(out, sz, "err 1..%d\n", MAX_CH); return -1; }
+        port_wr(p->hw, INF_MODEL_COLSRC, (uint32_t)(k - 1));
         uint32_t v = port_rd(p->hw, INF_MODEL_COLSRC);
-        (void)id; (void)col;
         if (v & 0x80000000u) outf(out, sz, "colsrc=%u:%u\n", (v >> 16) & 15, (v & 63) + 1);
         else outf(out, sz, "colsrc=none\n");
         outf(out, sz, "ok\n");
         return 0;
     }
     if (!strcmp(cmd, "latency") && n >= 2) {
-        double ms = atof(a);
+        errno = 0;
+        char *end;
+        double ms = strtod(a, &end);
+        if (errno || end == a || *end || !(ms > 0.0 && ms <= 5.0)) {
+            outf(out, sz, "err 0.5|1|2|5\n"); return -1;
+        }
         int m = ms <= 0.5 ? 0 : ms <= 1 ? 1 : ms <= 2 ? 2 : 3;
         if (port_set_latency(p, m)) { outf(out, sz, "err refused by the build\n"); return -1; }
         outf(out, sz, "ok\n");
         return 0;
     }
     if (!strcmp(cmd, "mode") && n >= 2) {
-        char *end; long mode = strtol(a, &end, 10);
-        if (*end || mode < 0 || mode > 3 || port_set_latency(p, (int)mode)) {
+        long mode;
+        if (parse_long(a, &mode) || mode < 0 || mode > 3 || port_set_latency(p, (int)mode)) {
             outf(out, sz, "err refused latency mode\n"); return -1;
         }
         outf(out, sz, "ok\n"); return 0;
     }
     if (!strcmp(cmd, "channels") && n >= 2) {
-        int k = atoi(a), lim = p->fs > 50000 ? p->caps_ch / 2 : p->caps_ch;
-        if (k < 1 || k > lim) { outf(out, sz, "err 1..%d\n", lim); return -1; }
+        long k;
+        int lim = p->fs > 50000 ? p->caps_ch / 2 : p->caps_ch;
+        if (parse_long(a, &k) || k < 1 || k > lim) { outf(out, sz, "err 1..%d\n", lim); return -1; }
         port_unadvertise(p);
-        p->channels = k;
+        p->channels = (int)k;
         port_apply_hw(p);
         port_advertise(p);
         p->dirty = 1;
@@ -244,26 +263,44 @@ int ctl_exec(port_t *p, const char *line, char *out, size_t sz)
         return 0;
     }
     if (!strcmp(cmd, "rate") && n >= 2) {
-        int fs = atoi(a);
-        if (fs != 48000 && fs != 96000) { outf(out, sz, "err 48000 or 96000\n"); return -1; }
-        if (port_set_rate(p, fs)) { outf(out, sz, "err rate exceeds multicast budget\n"); return -1; }
+        long fs;
+        if (parse_long(a, &fs) || (fs != 48000 && fs != 96000)) { outf(out, sz, "err 48000 or 96000\n"); return -1; }
+        if (port_set_rate(p, (int)fs)) { outf(out, sz, "err rate exceeds multicast budget\n"); return -1; }
         outf(out, sz, "ok\n");
         return 0;
     }
-    if (!strcmp(cmd, "unsub") && n >= 2) { sub_unsubscribe(p, atoi(a) - 1); outf(out, sz, "ok\n"); return 0; }
+    if (!strcmp(cmd, "unsub") && n >= 2) {
+        long k;
+        if (parse_long(a, &k) || k < 1 || k > MAX_CH) { outf(out, sz, "err 1..%d\n", MAX_CH); return -1; }
+        sub_unsubscribe(p, (int)k - 1); outf(out, sz, "ok\n"); return 0;
+    }
     if (!strcmp(cmd, "rxname") && n >= 3) {
-        port_rename_rx(p, atoi(a) - 1, line + (strstr(line, b) - line));
+        long k;
+        if (parse_long(a, &k) || k < 1 || k > MAX_CH) { outf(out, sz, "err 1..%d\n", MAX_CH); return -1; }
+        const char *name = line;
+        while (*name == ' ' || *name == '\t') name++;
+        while (*name && *name != ' ' && *name != '\t') name++;
+        while (*name == ' ' || *name == '\t') name++;
+        while (*name && *name != ' ' && *name != '\t') name++;
+        while (*name == ' ' || *name == '\t') name++;
+        port_rename_rx(p, (int)k - 1, name);
         outf(out, sz, "ok\n");
         return 0;
     }
     if (!strcmp(cmd, "mcastdel") && n >= 2) {
-        int r = txflow_delete_mcast(p, atoi(a) - 1);
+        long id;
+        if (parse_long(a, &id) || id < 1 || id > INT_MAX) { outf(out, sz, "err no such flow\n"); return -1; }
+        int r = txflow_delete_mcast(p, (int)id - 1);
         outf(out, sz, r ? "err no such flow\n" : "ok\n");
         return r;
     }
     if (!strcmp(cmd, "ptp") && n >= 2 && p->ptp) {
-        int role = !strcmp(a, "off") ? PTP_ROLE_OFF : !strcmp(a, "leader") ? PTP_ROLE_LEADER : !strcmp(a, "follower") ? PTP_ROLE_FOLLOWER : PTP_ROLE_AUTO;
-        int steer = n >= 3 && !strcmp(b, "steer");
+        int role = !strcmp(a, "off") ? PTP_ROLE_OFF : !strcmp(a, "leader") ? PTP_ROLE_LEADER :
+                   !strcmp(a, "follower") ? PTP_ROLE_FOLLOWER : !strcmp(a, "auto") ? PTP_ROLE_AUTO : -1;
+        if (role < 0 || (n >= 3 && strcmp(b, "steer"))) {
+            outf(out, sz, "err ptp off|auto|leader|follower [steer]\n"); return -1;
+        }
+        int steer = n >= 3;
         if (steer && !(p->clk && dclock_owner(p->clk))) { outf(out, sz, "err steer needs the desk clock owner (--owner)\n"); return -1; }
         ptp_set_role(p->ptp, role, steer);
         outf(out, sz, "ok\n");

@@ -88,6 +88,7 @@ static void status(port_t *p, char *o, size_t sz)
              c.locked, c.ppb, (unsigned long long)c.steps, (unsigned long long)c.media_loads, c.media_err);
         outf(o, sz, "audio_phase=%.4f\naudio_ppm=%.3f\ncs2k_ratio=0x%08x\ncs2k_ppm=%.3f\ncs2k_writes=%llu\nclock_fail=%s\n", c.audio_phase,
              c.audio_ppm, c.cs2k_ratio, c.cs2k_ppm, (unsigned long long)c.cs2k_writes, c.fail_leader ? "leader" : "holdover");
+        outf(o, sz, "media_drift_alarm=%d\n", p->drift_alarm);
     }
     int ntx = 0, nrx = 0;
     for (int f = 0; f < NTXF; f++)

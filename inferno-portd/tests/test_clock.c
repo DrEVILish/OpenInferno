@@ -958,6 +958,131 @@ static void test_ptp_dresp_rate_limit(void)
     teardown();
 }
 
+static void build_ptp_fup(uint8_t *b, const uint8_t uuid[6], uint16_t seq, uint16_t assoc_seq, uint32_t sec, uint32_t ns)
+{
+    ptp1_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.subdomain, "_DFLT", 5);
+    h.msgtype = 2; h.comm = 1;
+    memcpy(h.uuid, uuid, 6);
+    h.port = 1; h.seq = seq; h.control = PTP1_FOLLOW_UP;
+    ptp1_fup_t fu = { assoc_seq, sec, ns };
+    ptp1_put_followup(b, &h, &fu);
+}
+
+static void test_ptp_rx_validation(void)
+{
+    ptp_stats_t sa0, sa1, sb0, sb1;
+    dclock_stats_t cs0, cs1;
+
+    TEST("CLK-01/02: PTP rejects invalid ns >= 1e9, unicast dip, off-link sip, and non-_DFLT subdomain");
+    setup(0, -2);
+    settle();
+    uint32_t ip_a = net_ip(A.net), ip_b = net_ip(B.net);
+    ptp_set_role(A.ptp, PTP_ROLE_OFF, 0);
+
+    uint32_t sec, nsec;
+    dclock_now(A.clk, &sec, &nsec);
+    uint8_t sb[124], fb[52], db[124], rb[60];
+
+    /* Direct parser bounds check for ns = 1000000000u */
+    ptp1_sync_t ps;
+    ptp1_fup_t pf;
+    ptp1_dresp_t pr;
+    build_ptp_sync(sb, A.mac, 1, 0, sec, 1000000000u);
+    CHECKF(ptp1_get_sync(sb, 124, &ps) < 0, "ptp1_get_sync accepted ns=1000000000");
+    build_ptp_fup(fb, A.mac, 1, 1, sec, 1000000000u);
+    CHECKF(ptp1_get_followup(fb, 52, &pf) < 0, "ptp1_get_followup accepted ns=1000000000");
+    {
+        ptp1_hdr_t dh;
+        memset(&dh, 0, sizeof(dh));
+        memcpy(dh.subdomain, "_DFLT", 5); dh.msgtype = 2; dh.comm = 1;
+        memcpy(dh.uuid, A.mac, 6); dh.port = 1; dh.seq = 1; dh.control = PTP1_DELAY_RESP;
+        ptp1_dresp_t dr = { sec, 1000000000u, 1, { 0 }, 1, 1 };
+        memcpy(dr.req_uuid, B.mac, 6);
+        ptp1_put_delay_resp(rb, &dh, &dr);
+        CHECKF(ptp1_get_delay_resp(rb, 60, &pr) < 0, "ptp1_get_delay_resp accepted ns=1000000000");
+    }
+
+    ptp_get_stats(B.ptp, &sb0);
+    /* Packet-level ns = 1e9 Sync + Follow_Up */
+    build_ptp_sync(sb, A.mac, 200, PTP1_FLAG_ASSIST, sec, 1000000000u);
+    inject_udp(B.net, ip_a, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, sb, 124, sec, nsec);
+    build_ptp_fup(fb, A.mac, 201, 200, sec, 1000000000u);
+    inject_udp(B.net, ip_a, PTP1_GENERAL, PTP1_GROUP, PTP1_GENERAL, fb, 52, sec, nsec);
+    /* Unicast dip */
+    build_ptp_sync(sb, A.mac, 202, PTP1_FLAG_ASSIST, sec, nsec);
+    inject_udp(B.net, ip_a, PTP1_EVENT, ip_b, PTP1_EVENT, sb, 124, sec, nsec);
+    build_ptp_fup(fb, A.mac, 203, 202, sec, nsec);
+    inject_udp(B.net, ip_a, PTP1_GENERAL, ip_b, PTP1_GENERAL, fb, 52, sec, nsec);
+    /* Off-link sip */
+    uint32_t offlink = IP4(10, 0, 0, 1);
+    inject_udp(B.net, offlink, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, sb, 124, sec, nsec);
+    inject_udp(B.net, offlink, PTP1_GENERAL, PTP1_GROUP, PTP1_GENERAL, fb, 52, sec, nsec);
+    /* Wrong subdomain (prefix mismatch and trailing byte in 16-byte subdomain) */
+    memcpy(sb + 4, "_ALT", 4);
+    inject_udp(B.net, ip_a, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, sb, 124, sec, nsec);
+    build_ptp_sync(sb, A.mac, 204, PTP1_FLAG_ASSIST, sec, nsec);
+    sb[19] = 1;
+    inject_udp(B.net, ip_a, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, sb, 124, sec, nsec);
+    memcpy(fb + 4, "_ALT", 4);
+    inject_udp(B.net, ip_a, PTP1_GENERAL, PTP1_GROUP, PTP1_GENERAL, fb, 52, sec, nsec);
+
+    ptp_get_stats(B.ptp, &sb1);
+    CHECKF(sb1.syncs_rx == sb0.syncs_rx && sb1.fups_rx == sb0.fups_rx,
+           "invalid PTP RX reached follower: syncs +%llu fups +%llu",
+           (unsigned long long)(sb1.syncs_rx - sb0.syncs_rx),
+           (unsigned long long)(sb1.fups_rx - sb0.fups_rx));
+
+    /* Unicast dip and off-link sip Delay_Req rejected on leader A */
+    ptp_set_role(A.ptp, PTP_ROLE_LEADER, 1);
+    run(0.05);
+    ptp_get_stats(A.ptp, &sa0);
+    build_ptp_dreq(db, B.mac, 300, sec, nsec);
+    inject_udp(A.net, ip_b, PTP1_EVENT, ip_a, PTP1_EVENT, db, 124, sec, nsec);
+    inject_udp(A.net, offlink, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, db, 124, sec, nsec);
+    ptp_get_stats(A.ptp, &sa1);
+    CHECKF(sa1.dreq_rx == sa0.dreq_rx, "invalid Delay_Req accepted by leader: +%llu",
+           (unsigned long long)(sa1.dreq_rx - sa0.dreq_rx));
+
+    /* 16-UUID unqualified flood while B is locked onto A: locked parent immune */
+    dclock_get_stats(B.clk, &cs0);
+    for (int k = 0; k < 16; k++) {
+        uint8_t fuuid[6] = { 0x02, 0x4f, 0x50, 0x53, 0xaa, (uint8_t)(k + 1) };
+        uint32_t fip = (ip_b & 0xFFFF0000u) | (uint32_t)(0x4100 + k + 1);
+        dclock_now(A.clk, &sec, &nsec);
+        build_ptp_sync(sb, fuuid, (uint16_t)(400 + k), PTP1_FLAG_ASSIST, sec + 10, nsec);
+        inject_udp(B.net, fip, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, sb, 124, sec, nsec);
+    }
+    run(1.5);
+    ptp_get_stats(B.ptp, &sb1);
+    dclock_get_stats(B.clk, &cs1);
+    CHECKF(ptp_state(B.ptp) == PTP_SLAVE && dclock_mode(B.clk) == DCLK_FOLLOWER &&
+           sb1.servo_state == SERVO_LOCKED && fabs(sb1.offset_ns) < 100.0 && cs1.steps == cs0.steps,
+           "16-UUID flood disrupted locked follower: state=%d mode=%d servo=%d off=%.0f",
+           ptp_state(B.ptp), dclock_mode(B.clk), sb1.servo_state, sb1.offset_ns);
+    teardown();
+
+    /* 16-UUID unqualified flood before leader appears: eviction lets real leader join < 3 s */
+    TEST("CLK-01/02: fm[] evicts unqualified flood entries so a real leader can still join");
+    setup(0, -2);
+    ptp_set_role(A.ptp, PTP_ROLE_OFF, 0);
+    run(10.0); /* finish link-local ARP probe; B fm[] empty */
+    ip_b = net_ip(B.net);
+    for (int k = 0; k < 16; k++) {
+        uint8_t fuuid[6] = { 0x02, 0x4f, 0x50, 0x53, 0xbb, (uint8_t)(k + 1) };
+        uint32_t fip = (ip_b & 0xFFFF0000u) | (uint32_t)(0x4200 + k + 1);
+        dclock_now(B.clk, &sec, &nsec);
+        build_ptp_sync(sb, fuuid, (uint16_t)(500 + k), PTP1_FLAG_ASSIST, sec, nsec);
+        inject_udp(B.net, fip, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, sb, 124, sec, nsec);
+    }
+    ptp_set_role(A.ptp, PTP_ROLE_LEADER, 1);
+    run(3.0);
+    CHECKF(ptp_state(B.ptp) == PTP_SLAVE, "real leader blocked from flooded fm[] (state=%s)",
+           ptp_state_name(ptp_state(B.ptp)));
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -976,6 +1101,7 @@ int main(void)
     test_leader_skip_listening();
     test_ptp_leader_pin_ip_twostep();
     test_ptp_dresp_rate_limit();
+    test_ptp_rx_validation();
     /* the PRO1's default: the glide at the loop's 5 ppm/s (the phase moves with it), then locked */
     test_acquisition(50.0, 0, 12.0, 30.0, 13.0, 12);
     test_acquisition(-50.0, 0, 12.0, 30.0, 13.0, 12);

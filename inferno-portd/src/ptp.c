@@ -123,6 +123,7 @@ int ptp1_get_sync(const uint8_t *b, int n, ptp1_sync_t *s)
     if (n < 124) return -1;
     const uint8_t *c = b + 40;
     s->sec = get32(c); s->ns = get32(c + 4);
+    if (s->ns >= 1000000000u) return -1;
     s->epoch = get16(c + 8);
     s->utc_offset = (int16_t)get16(c + 10);
     get_gm(c + 12, &s->gm);
@@ -146,6 +147,7 @@ int ptp1_get_followup(const uint8_t *b, int n, ptp1_fup_t *f)
     f->assoc_seq = get16(b + 42);
     f->sec = get32(b + 44);
     f->ns = get32(b + 48);
+    if (f->ns >= 1000000000u) return -1;
     return 0;
 }
 
@@ -154,6 +156,7 @@ int ptp1_get_delay_resp(const uint8_t *b, int n, ptp1_dresp_t *r)
     if (n < 60) return -1;
     const uint8_t *c = b + 40;
     r->sec = get32(c); r->ns = get32(c + 4);
+    if (r->ns >= 1000000000u) return -1;
     r->req_comm = c[9];
     memcpy(r->req_uuid, c + 10, 6);
     r->req_port = get16(c + 16);
@@ -408,6 +411,8 @@ static void on_txstamp(void *ctx, uint8_t tag, const stamp_t *ts)
     }
 }
 
+static int qualified(const ptp_t *p, const fm_t *f, uint64_t now);
+
 static int fm_find(ptp_t *p, const uint8_t *uuid, uint16_t port, int create)
 {
     int fr = -1;
@@ -415,7 +420,43 @@ static int fm_find(ptp_t *p, const uint8_t *uuid, uint16_t port, int create)
         if (p->fm[i].used && !memcmp(p->fm[i].uuid, uuid, 6) && p->fm[i].port == port) return i;
         if (!p->fm[i].used && fr < 0) fr = i;
     }
-    if (!create || fr < 0) return -1;
+    if (!create) return -1;
+    uint64_t now = g_now();
+    /* Pass 2: expired non-parent entry (> 8 s), oldest rx[0] first */
+    if (fr < 0) {
+        for (int i = 0; i < NFM; i++) {
+            if (i == p->parent) continue;
+            if ((int64_t)(now - p->fm[i].rx[0]) > 8000000000LL) {
+                if (fr < 0 || (int64_t)(p->fm[i].rx[0] - p->fm[fr].rx[0]) < 0) fr = i;
+            }
+        }
+    }
+    /* Pass 3: unqualified non-parent entry, oldest rx[0] first */
+    if (fr < 0) {
+        for (int i = 0; i < NFM; i++) {
+            if (i == p->parent) continue;
+            if (!qualified(p, &p->fm[i], now)) {
+                if (fr < 0 || (int64_t)(p->fm[i].rx[0] - p->fm[fr].rx[0]) < 0) fr = i;
+            }
+        }
+    }
+    /* Pass 4: qualified non-parent entry, worst BMCA rank (ties broken by oldest rx[0]) */
+    if (fr < 0) {
+        ptp1_ds_t wd = { 0 }, d;
+        for (int i = 0; i < NFM; i++) {
+            if (i == p->parent) continue;
+            fm_ds(&p->fm[i], &d);
+            if (fr < 0) {
+                fr = i; wd = d;
+            } else {
+                int cmp = ptp1_compare(&d, &wd);
+                if (cmp > 0 || (cmp == 0 && (int64_t)(p->fm[i].rx[0] - p->fm[fr].rx[0]) < 0)) {
+                    fr = i; wd = d;
+                }
+            }
+        }
+    }
+    if (fr < 0) return -1;
     memset(&p->fm[fr], 0, sizeof(fm_t));
     p->fm[fr].used = 1;
     memcpy(p->fm[fr].uuid, uuid, 6);
@@ -532,13 +573,19 @@ static void sample(ptp_t *p)
     p->t1_ok = p->t2_ok = 0;
 }
 
+static int ptp_valid_rx(const ptp_t *p, uint32_t sip, uint32_t dip, const ptp1_hdr_t *h)
+{
+    static const uint8_t dflt[16] = "_DFLT";
+    return dip == PTP1_GROUP && net_is_local(p->n, sip) && !memcmp(h->subdomain, dflt, 16);
+}
+
 static void on_event(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint16_t dport, const uint8_t *d, int n,
                      const stamp_t *ts)
 {
-    (void)sip; (void)sport; (void)dip; (void)dport;
+    (void)sport; (void)dport;
     ptp_t *p = ctx;
     ptp1_hdr_t h;
-    if (p->c.role == PTP_ROLE_OFF || ptp1_get_hdr(d, n, &h) || !memcmp(h.uuid, p->uuid, 6)) return;
+    if (p->c.role == PTP_ROLE_OFF || ptp1_get_hdr(d, n, &h) || !ptp_valid_rx(p, sip, dip, &h) || !memcmp(h.uuid, p->uuid, 6)) return;
     if (h.control == PTP1_SYNC) {
         ptp1_sync_t s;
         if (ptp1_get_sync(d, n, &s)) return;
@@ -611,10 +658,11 @@ static void on_event(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint
 static void on_general(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint16_t dport, const uint8_t *d, int n,
                        const stamp_t *ts)
 {
-    (void)sip; (void)sport; (void)dip; (void)dport; (void)ts;
+    (void)sport; (void)dport; (void)ts;
     ptp_t *p = ctx;
     ptp1_hdr_t h;
-    if (p->c.role == PTP_ROLE_OFF || ptp1_get_hdr(d, n, &h) || p->state != PTP_SLAVE || p->parent < 0) return;
+    if (p->c.role == PTP_ROLE_OFF || ptp1_get_hdr(d, n, &h) || !ptp_valid_rx(p, sip, dip, &h) ||
+        p->state != PTP_SLAVE || p->parent < 0) return;
     const fm_t *f = &p->fm[p->parent];
     if (sip != f->ip || memcmp(h.uuid, f->uuid, 6) || h.port != f->port) return;
     if (h.control == PTP1_FOLLOW_UP) {

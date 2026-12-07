@@ -149,7 +149,15 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--owner")) o.clock_owner = 1;
         else if (ARG("--ptp")) o.ptp_role = !strcmp(v, "off") ? 0 : !strcmp(v, "leader") ? 2 : !strcmp(v, "follower") ? 3 : 1;
         else if (!strcmp(a, "--steer")) o.ptp_steer = 1;
-        else if (ARG("--log-sync")) o.log_sync = (int8_t)atoi(v);
+        else if (ARG("--log-sync")) {
+            char *end; errno = 0;
+            long ls = strtol(v, &end, 10);
+            if (errno || end == v || *end || ls < -4 || ls > 4) {
+                fprintf(stderr, "bad --log-sync (-4..4)\n");
+                return 2;
+            }
+            o.log_sync = (int8_t)ls;
+        }
         else if (!strcmp(a, "--audio-loop")) o.audio_loop = 1;
         else if (!strcmp(a, "--cs2k")) o.cs2k = 1;
         else if (ARG("--cs2k-r0")) o.cs2k_r0 = num(v);

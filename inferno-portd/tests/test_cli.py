@@ -161,5 +161,25 @@ class CliEdges(unittest.TestCase):
                         self.assertEqual(proc.returncode, 0 if reply == b"ok\n" else 1, err)
 
 
+    def test_log_sync_bounds(self):
+        for v in ("-5", "5", "100", "-128", "x", "", "1abc"):
+            with self.subTest(log_sync=v):
+                result = subprocess.run([BIN, "--backend", "model", "-q", "--log-sync", v],
+                                        capture_output=True, timeout=2)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"bad --log-sync", result.stderr)
+        for v in ("-4", "0", "4"):
+            with self.subTest(log_sync=v):
+                with subprocess.Popen([BIN, "--backend", "model", "-q", "--log-sync", v],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                    try:
+                        code = proc.wait(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        self.assertEqual(proc.wait(timeout=2), 0)
+                    else:
+                        self.fail(f"--log-sync {v} rejected with exit {code}")
+
+
 if __name__ == "__main__":
     unittest.main()

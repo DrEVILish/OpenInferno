@@ -209,6 +209,26 @@ int main(void)
     ipv4(f, 1514, 1); f[34] = 8;
     net_input(n, f, 1514, &ts);
     net_get_stats(n, &stats); CHECK(stats.icmp == 1);
+    TEST("INF-03: ICMP echo ignores broadcast/multicast dip and spoofed/broadcast/self sip");
+    static const struct { uint32_t sip, dip; } bad_icmp[] = {
+        { IP4(192, 168, 1, 3), IP4(192, 168, 1, 255) },
+        { IP4(192, 168, 1, 3), 0xFFFFFFFFu },
+        { IP4(192, 168, 1, 3), IP4(224, 0, 0, 1) },
+        { 0u,                  IP4(192, 168, 1, 2) },
+        { 0xFFFFFFFFu,         IP4(192, 168, 1, 2) },
+        { IP4(192, 168, 1, 255), IP4(192, 168, 1, 2) },
+        { IP4(224, 0, 0, 1),   IP4(192, 168, 1, 2) },
+        { IP4(127, 0, 0, 1),   IP4(192, 168, 1, 2) },
+        { IP4(192, 168, 1, 2), IP4(192, 168, 1, 2) },
+    };
+    for (size_t i = 0; i < ARRAY_LEN(bad_icmp); i++) {
+        ipv4(f, 64, 1); f[34] = 8;
+        put32(f + 26, bad_icmp[i].sip); put32(f + 30, bad_icmp[i].dip);
+        put16(f + 24, 0); put16(f + 24, inet_csum(f + 14, 20, 0));
+        net_input(n, f, 64, &ts);
+        net_get_stats(n, &stats);
+        CHECKF(stats.icmp == 1, "bad ICMP case %zu answered (icmp=%llu)", i, (unsigned long long)stats.icmp);
+    }
     TEST("valid odd-length UDP, corrupt UDP, and optional zero checksum");
     ipv4(f, 45, 17);
     uint8_t *u = f + 34;

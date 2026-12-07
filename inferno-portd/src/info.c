@@ -16,6 +16,8 @@
 #define HB_GROUP      IP4(224, 0, 0, 233)
 #define HB_PORT       8708
 #define MCAST_HDR     32
+#define INFO_RL_WIN_NS 1000000000ull
+#define INFO_RL_MAX    16
 
 static const char *VENDOR = "OpenProSeries";
 
@@ -142,11 +144,36 @@ void info_channel_change(port_t *p, const int *ch, int n)
 static void on_info(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint16_t dport, const uint8_t *d, int n,
                     const stamp_t *ts)
 {
-    (void)sip; (void)sport; (void)dip; (void)dport; (void)ts;
+    (void)sport; (void)dip; (void)dport; (void)ts;
     port_t *p = ctx;
     if (n < 32) return;
     const uint8_t *op = d + 24;
     if (op[0] != 0x07 || op[2] != 0 || op[4] || op[5] || op[6]) return;
+    if (op[3] != 0x61 && op[3] != 0xc1 && op[3] != 0x13 && op[3] != 0x77) {
+        LOGD("info request opcode %02x%02x%02x%02x", op[0], op[1], op[2], op[3]);
+        return;
+    }
+    uint64_t now = g_now();
+    if (!net_is_local(p->net, sip)) {
+        if (!p->info_offlink_log || now - p->info_offlink_log >= 10000000000ull) {
+            char sb[32];
+            LOGW("info: ignoring UDP 8700 request from off-link source %s", ip_str(sip, sb));
+            p->info_offlink_log = now;
+        }
+        return;
+    }
+    if (!p->info_rl_win || now - p->info_rl_win >= INFO_RL_WIN_NS) {
+        p->info_rl_win = now;
+        p->info_rl_cnt = 0;
+    }
+    if (p->info_rl_cnt >= INFO_RL_MAX) {
+        if (!p->info_rl_log || now - p->info_rl_log >= 10000000000ull) {
+            LOGW("info: rate-limited UDP 8700 requests (>%d/s)", INFO_RL_MAX);
+            p->info_rl_log = now;
+        }
+        return;
+    }
+    p->info_rl_cnt++;
     switch (op[3]) {
     case 0x61: board_info(p); break;
     case 0xc1: product_info(p); break;
@@ -156,7 +183,6 @@ static void on_info(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint1
         msend(p, DEVINFO_GROUP, DEVINFO_PORT, 0xffff, o, r, 8);
         break;
     }
-    default: LOGD("info request opcode %02x%02x%02x%02x", op[0], op[1], op[2], op[3]); break;
     }
 }
 

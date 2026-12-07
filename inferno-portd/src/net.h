@@ -31,6 +31,7 @@ uint32_t net_ip(const net_t *n);
 uint32_t net_mask(const net_t *n);
 uint32_t net_gw(const net_t *n);
 const uint8_t *net_mac(const net_t *n);
+int    net_is_local(const net_t *n, uint32_t ip);
 
 /* port 0 = a free ephemeral port; returns the port or -1 */
 int    net_udp_bind(net_t *n, uint16_t port, udp_cb cb, void *ctx);

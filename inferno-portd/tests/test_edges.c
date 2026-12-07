@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 int settings_apply_line(port_t *p, const char *line, int at_start);
 
@@ -1022,6 +1023,93 @@ static void test_ctl_strictness(void)
     teardown();
 }
 
+static int ctl_connect_nb(const char *path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+    CHECK(connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+    return fd;
+}
+
+static void test_ctl_socket_hardening(void)
+{
+    TEST("INF-03: ctl socket uses 0600 perms, evicts idle slots > 2 s, and disconnects idle clients > 30 s");
+    setup();
+    char dir[] = "/tmp/openinferno-harden-XXXXXX", path[108];
+    CHECK(mkdtemp(dir) != NULL);
+    snprintf(path, sizeof(path), "%s/control", dir);
+    ctl_t c;
+    CHECK(ctl_listen(&c, path) == 0);
+
+    /* 1. Socket permissions must be 0600 */
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    CHECKF((st.st_mode & 0777) == 0600, "ctl socket mode %04o != 0600", (unsigned)(st.st_mode & 0777));
+
+    /* 2. Fill all CTL_CLIENTS slots with idle clients, advance 3 s, 5th client must evict & succeed */
+    int f[CTL_CLIENTS + 1];
+    for (int i = 0; i < CTL_CLIENTS; i++) {
+        f[i] = ctl_connect_nb(path);
+        ctl_poll(&c, &p);
+    }
+    now += 3000000000ull;
+    f[CTL_CLIENTS] = ctl_connect_nb(path);
+    CHECK(write(f[CTL_CLIENTS], "status\n", 7) == 7);
+    char out[4096] = "";
+    int got = 0;
+    for (int i = 0; i < 10 && !strstr(out, "ok\n"); i++) {
+        ctl_poll(&c, &p);
+        ssize_t r = read(f[CTL_CLIENTS], out + got, sizeof(out) - 1 - (size_t)got);
+        if (r > 0) { got += (int)r; out[got] = 0; }
+    }
+    CHECKF(strstr(out, "ok\n") != NULL, "5th client failed to evict >2s idle slot: out='%s'", out);
+    for (int i = 0; i <= CTL_CLIENTS; i++) close(f[i]);
+    for (int i = 0; i < 4; i++) ctl_poll(&c, &p);
+
+    /* 3. Idle client closed at 31 s while active client refreshed at 15 s stays open */
+    int ci = ctl_connect_nb(path);
+    ctl_poll(&c, &p);
+    int ca = ctl_connect_nb(path);
+    ctl_poll(&c, &p);
+
+    now += 15000000000ull;
+    ctl_poll(&c, &p);
+    CHECK(write(ca, "status\n", 7) == 7);
+    memset(out, 0, sizeof(out)); got = 0;
+    for (int i = 0; i < 10 && !strstr(out, "ok\n"); i++) {
+        ctl_poll(&c, &p);
+        ssize_t r = read(ca, out + got, sizeof(out) - 1 - (size_t)got);
+        if (r > 0) { got += (int)r; out[got] = 0; }
+    }
+    CHECKF(strstr(out, "ok\n") != NULL, "active client failed at 15 s");
+
+    now += 16000000000ull;
+    ctl_poll(&c, &p);
+    char tmp[32];
+    ssize_t rc = read(ci, tmp, sizeof(tmp));
+    CHECKF(rc == 0, "idle ctl client not disconnected at 31 s (rc=%zd errno=%d)", rc, errno);
+
+    CHECK(write(ca, "status\n", 7) == 7);
+    memset(out, 0, sizeof(out)); got = 0;
+    for (int i = 0; i < 10 && !strstr(out, "ok\n"); i++) {
+        ctl_poll(&c, &p);
+        ssize_t r = read(ca, out + got, sizeof(out) - 1 - (size_t)got);
+        if (r > 0) { got += (int)r; out[got] = 0; }
+    }
+    CHECKF(strstr(out, "ok\n") != NULL, "active client unexpectedly closed at 31 s");
+
+    close(ci);
+    close(ca);
+    ctl_close(&c);
+    rmdir(dir);
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = LOG_ERR; g_now_ns = vnow;
@@ -1040,5 +1128,6 @@ int main(void)
     test_unknown_opcode();
     test_info_rate_limit();
     test_ctl_strictness();
+    test_ctl_socket_hardening();
     return t_done("test_edges");
 }

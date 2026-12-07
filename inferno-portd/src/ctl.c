@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* ctl.c - the local control socket: OMC (through the AMU relay, or directly in host tests) sets the port up with
  * one-line text commands and reads its state. Protocol (each command answers lines, then "ok" or "err <why>"):
  *   deskname <NAME>            the device becomes "<NAME>-<n>"
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -339,7 +341,9 @@ int ctl_listen(ctl_t *c, const char *path)
     sa.sun_family = AF_UNIX;
     snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
     unlink(path);
-    if (bind(c->lfd, (struct sockaddr *)&sa, sizeof(sa)) || listen(c->lfd, 4)) { close(c->lfd); c->lfd = -1; return -1; }
+    if (bind(c->lfd, (struct sockaddr *)&sa, sizeof(sa)) || chmod(path, 0600) || listen(c->lfd, 4)) {
+        close(c->lfd); unlink(path); c->lfd = -1; return -1;
+    }
     snprintf(c->path, sizeof(c->path), "%s", path);
     return 0;
 }
@@ -381,31 +385,67 @@ static int send_fd_ok(int cfd, int pass_fd)
     return n == (ssize_t)sizeof(ok) ? 0 : -1;
 }
 
+#define CTL_IDLE_NS       30000000000ull
+#define CTL_EVICT_IDLE_NS 2000000000ull
+
 int ctl_poll(ctl_t *c, port_t *p)
 {
     int quit = 0;
     if (c->lfd < 0) return 0;
-    int fd = accept(c->lfd, NULL, NULL);
-    if (fd >= 0) {
-        int ok = 0;
-        if (fcntl(fd, F_SETFL, O_NONBLOCK) == 0)
-            for (int i = 0; i < CTL_CLIENTS; i++) if (c->cl[i].fd < 0) {
-                memset(&c->cl[i], 0, sizeof(c->cl[i])); c->cl[i].fd = fd; ok = 1; break;
+    uint64_t now = g_now();
+    for (int acc = 0; acc < CTL_CLIENTS + 2; acc++) {
+        int fd = accept(c->lfd, NULL, NULL);
+        if (fd < 0) break;
+        struct ucred uc;
+        socklen_t ul = sizeof(uc);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &ul) != 0 || ul != sizeof(uc) ||
+            (uc.uid != geteuid() && uc.uid != 0) || fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+            close(fd);
+            continue;
+        }
+        int slot = -1;
+        for (int i = 0; i < CTL_CLIENTS; i++) {
+            if (c->cl[i].fd < 0) { slot = i; break; }
+        }
+        if (slot < 0) {
+            int ev = -1;
+            for (int i = 0; i < CTL_CLIENTS; i++) {
+                if (c->cl[i].last_active && now >= c->cl[i].last_active &&
+                    now - c->cl[i].last_active >= CTL_EVICT_IDLE_NS) {
+                    if (ev < 0 || c->cl[i].last_active < c->cl[ev].last_active) ev = i;
+                }
             }
-        if (!ok) close(fd);
+            if (ev >= 0) {
+                close(c->cl[ev].fd);
+                c->cl[ev].fd = -1;
+                slot = ev;
+            }
+        }
+        if (slot < 0) { close(fd); continue; }
+        memset(&c->cl[slot], 0, sizeof(c->cl[slot]));
+        c->cl[slot].fd = fd;
+        c->cl[slot].last_active = now;
     }
     for (int i = 0; i < CTL_CLIENTS; i++) {
         struct ctl_client *k = &c->cl[i];
         if (k->fd < 0) continue;
+        if (!k->last_active) k->last_active = now;
+        int had_out = k->out_len > k->out_pos, prev_pos = k->out_pos;
         int sent = ctl_flush(k);
         if (sent < 0) { close(k->fd); k->fd = -1; continue; }
-        if (!sent) continue;
+        if (had_out && (sent == 1 || k->out_pos != prev_pos)) k->last_active = now;
+        if (!sent) {
+            if (now >= k->last_active && now - k->last_active >= CTL_IDLE_NS) {
+                close(k->fd); k->fd = -1;
+            }
+            continue;
+        }
         if (k->quit) { quit = 1; continue; }
         ssize_t r = read(k->fd, k->buf + k->n, sizeof(k->buf) - 1 - (size_t)k->n);
         if ((r == 0 && !memchr(k->buf, '\n', (size_t)k->n)) || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
             close(k->fd); k->fd = -1; continue;
         }
-        if (r > 0) k->n += (int)r;
+        if (r > 0) { k->n += (int)r; k->last_active = now; }
         k->buf[k->n] = 0;
         char *nl;
         while ((nl = strchr(k->buf, '\n'))) {
@@ -419,6 +459,7 @@ int ctl_poll(ctl_t *c, port_t *p)
                     close(peer);
                     if (ok != 0) { relay_close(p->relay); close(k->fd); k->fd = -1; break; }
                     k->out_len = 0;
+                    k->last_active = now;
                     int used = (int)(nl + 1 - k->buf);
                     memmove(k->buf, nl + 1, (size_t)(k->n - used) + 1); k->n -= used;
                     continue;
@@ -429,14 +470,20 @@ int ctl_poll(ctl_t *c, port_t *p)
                 k->quit = ctl_exec(p, k->buf, k->out, sizeof(k->out)) == 1;
                 k->out_len = (int)strlen(k->out);
             }
+            k->last_active = now;
             int used = (int)(nl + 1 - k->buf);
             memmove(k->buf, nl + 1, (size_t)(k->n - used) + 1); k->n -= used;
+            had_out = k->out_len > k->out_pos; prev_pos = k->out_pos;
             sent = ctl_flush(k);
             if (sent < 0) { close(k->fd); k->fd = -1; break; }
+            if (had_out && (sent == 1 || k->out_pos != prev_pos)) k->last_active = now;
             if (!sent) break;
             if (k->quit) { quit = 1; break; }
         }
-        if (k->fd >= 0 && k->n >= (int)sizeof(k->buf) - 1) { close(k->fd); k->fd = -1; }
+        if (k->fd >= 0 && (k->n >= (int)sizeof(k->buf) - 1 ||
+            (!k->quit && now >= k->last_active && now - k->last_active >= CTL_IDLE_NS))) {
+            close(k->fd); k->fd = -1;
+        }
     }
     return quit;
 }

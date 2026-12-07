@@ -192,6 +192,7 @@ int ptp1_compare(const ptp1_ds_t *a, const ptp1_ds_t *b)
 #define PTP_DELAY_JUMP_NS 1000000.0
 typedef struct {
     int      used;
+    uint8_t  two_step;
     uint8_t  uuid[6];
     uint32_t ip;
     uint16_t port;
@@ -231,6 +232,7 @@ struct ptp {
     uint64_t step_holdover_log; /* rate-limit the refused-step warning */
     uint64_t compete_log;       /* rate-limit competing-leader warnings */
     uint8_t  compete_last_uuid[6];
+    uint64_t spoof_log;         /* rate-limit leader IP / two-step mismatch warnings */
     /* leader */
     uint16_t sync_pending_seq;
     int      sync_pending;
@@ -540,7 +542,30 @@ static void on_event(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint
         int i = fm_find(p, h.uuid, h.port, 1);
         if (i < 0) return;
         fm_t *f = &p->fm[i];
-        f->ip = sip;
+        uint8_t assist = (h.flags & PTP1_FLAG_ASSIST) != 0;
+        if (f->nrx == 0) {
+            f->ip = sip;
+            f->two_step = assist;
+        } else {
+            if (sip != f->ip) {
+                uint64_t now = g_now();
+                if (!p->spoof_log || now - p->spoof_log >= 10000000000ull) {
+                    char sb[32];
+                    LOGW("PTP: ignoring Sync with leader UUID from wrong IP %s", ip_str(sip, sb));
+                    p->spoof_log = now;
+                }
+                return;
+            }
+            if (assist != f->two_step) {
+                uint64_t now = g_now();
+                if (!p->spoof_log || now - p->spoof_log >= 10000000000ull) {
+                    char sb[32];
+                    LOGW("PTP: ignoring Sync with flipped two-step flag from %s", ip_str(sip, sb));
+                    p->spoof_log = now;
+                }
+                return;
+            }
+        }
         f->last = s;
         memmove(f->rx + 1, f->rx, sizeof(f->rx) - sizeof(f->rx[0]));
         f->rx[0] = g_now();
@@ -574,8 +599,9 @@ static void on_general(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, ui
     ptp1_hdr_t h;
     if (p->c.role == PTP_ROLE_OFF || ptp1_get_hdr(d, n, &h) || p->state != PTP_SLAVE || p->parent < 0) return;
     const fm_t *f = &p->fm[p->parent];
-    if (memcmp(h.uuid, f->uuid, 6) || h.port != f->port) return;
+    if (sip != f->ip || memcmp(h.uuid, f->uuid, 6) || h.port != f->port) return;
     if (h.control == PTP1_FOLLOW_UP) {
+        if (!f->two_step) return;
         ptp1_fup_t fu;
         if (ptp1_get_followup(d, n, &fu)) return;
         p->st.fups_rx++;

@@ -60,9 +60,10 @@ module ptp_clock (
                 else ns <= ns_sum[29:0];
             end
             nco <= n_sum[31:0];
+            frame_strobe <= n_sum[32];     // every NCO wrap is a frame, also one that coincides with set_media (N15)
             if (set_media) begin media_ts <= set_media_ts; media_sec <= set_media_sec; media_sub <= set_media_sub; end
             else if (n_sum[32]) begin
-                media_ts <= media_ts + 32'd1; frame_strobe <= 1'b1;
+                media_ts <= media_ts + 32'd1;
                 if (media_sub + 17'd1 >= media_fs) begin media_sub <= 17'd0; media_sec <= media_sec + 32'd1; end
                 else media_sub <= media_sub + 17'd1;
             end

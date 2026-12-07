@@ -190,6 +190,8 @@ int ptp1_compare(const ptp1_ds_t *a, const ptp1_ds_t *b)
  * accepted sample moves the delay (and the offset) by at most 125 us: below the 200 us after-lock window, so one
  * sample can never push a locked follower into HOLDOVER */
 #define PTP_DELAY_JUMP_NS 1000000.0
+#define PTP_DRESP_WIN_NS  100000000ull
+#define PTP_DRESP_MAX     8
 typedef struct {
     int      used;
     uint8_t  two_step;
@@ -236,6 +238,8 @@ struct ptp {
     /* leader */
     uint16_t sync_pending_seq;
     int      sync_pending;
+    uint64_t dresp_rl_win, dresp_rl_log;
+    int      dresp_rl_cnt;
     ptp_stats_t st;
 };
 
@@ -580,6 +584,19 @@ static void on_event(void *ctx, uint32_t sip, uint16_t sport, uint32_t dip, uint
         }
     } else if (h.control == PTP1_DELAY_REQ && p->state == PTP_MASTER) {
         p->st.dreq_rx++;
+        uint64_t now = g_now();
+        if (!p->dresp_rl_win || now - p->dresp_rl_win >= PTP_DRESP_WIN_NS) {
+            p->dresp_rl_win = now;
+            p->dresp_rl_cnt = 0;
+        }
+        if (p->dresp_rl_cnt >= PTP_DRESP_MAX) {
+            if (!p->dresp_rl_log || now - p->dresp_rl_log >= 10000000000ull) {
+                LOGW("PTP: rate-limited Delay_Resp replies (>%d / 100 ms)", PTP_DRESP_MAX);
+                p->dresp_rl_log = now;
+            }
+            return;
+        }
+        p->dresp_rl_cnt++;
         ptp1_hdr_t r;
         hdr_init(p, &r, 0, PTP1_DELAY_RESP, h.seq);
         ptp1_dresp_t dr = { ts->sec, ts->ns, h.comm, { 0 }, h.port, h.seq };

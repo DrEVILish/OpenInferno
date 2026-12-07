@@ -790,6 +790,24 @@ static void build_ptp_sync(uint8_t *b, const uint8_t uuid[6], uint16_t seq, uint
     ptp1_put_sync(b, &h, &sy);
 }
 
+static void build_ptp_dreq(uint8_t *b, const uint8_t uuid[6], uint16_t seq, uint32_t sec, uint32_t ns)
+{
+    ptp1_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.subdomain, "_DFLT", 5);
+    h.msgtype = 1; h.comm = 1;
+    memcpy(h.uuid, uuid, 6);
+    h.port = 1; h.seq = seq; h.control = PTP1_DELAY_REQ;
+    ptp1_sync_t sy;
+    memset(&sy, 0, sizeof(sy));
+    sy.sec = sec; sy.ns = ns;
+    sy.gm.comm = 1; memcpy(sy.gm.uuid, uuid, 6); sy.gm.port = 1; sy.gm.seq = seq;
+    sy.gm.stratum = 4; memcpy(sy.gm.ident, "DFLT", 4); sy.gm.variance = (int16_t)0xF060; sy.gm.preferred = 1;
+    sy.sync_interval = 0x7f; sy.local_variance = (int16_t)0xF060; sy.local_stratum = 255;
+    memcpy(sy.local_ident, "DFLT", 4); sy.parent_comm = 1; memcpy(sy.parent_uuid, uuid, 6); sy.parent_port = 1;
+    ptp1_put_sync(b, &h, &sy);
+}
+
 static void test_ptp_leader_pin_ip_twostep(void)
 {
     char log[8192];
@@ -886,6 +904,60 @@ static void test_ptp_leader_pin_ip_twostep(void)
     teardown();
 }
 
+static void test_ptp_dresp_rate_limit(void)
+{
+    char log[8192];
+    ptp_stats_t sa0, sa1;
+    net_stats_t na0, na1;
+
+    TEST("CLK-01: Delay_Req flood rate-limits Delay_Resp replies without queue drops and recovers");
+    setup(0, -2);
+    settle();
+    ptp_set_role(B.ptp, PTP_ROLE_OFF, 0);
+    run(0.15);
+
+    uint32_t ip_b = net_ip(B.net);
+    ptp_get_stats(A.ptp, &sa0);
+    net_get_stats(A.net, &na0);
+    clk_log_begin();
+    for (int ms = 0; ms < 10; ms++) {
+        for (int j = 0; j < 10; j++) {
+            uint32_t sec, nsec;
+            dclock_now(A.clk, &sec, &nsec);
+            uint8_t b[124];
+            build_ptp_dreq(b, B.mac, (uint16_t)(ms * 10 + j + 1), sec, nsec);
+            inject_udp(A.net, ip_b, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, b, 124, sec, nsec);
+        }
+        run(0.001);
+    }
+    clk_log_end(log, sizeof(log));
+    ptp_get_stats(A.ptp, &sa1);
+    net_get_stats(A.net, &na1);
+    uint64_t dreq = sa1.dreq_rx - sa0.dreq_rx;
+    uint64_t dresp = sa1.dresp_tx - sa0.dresp_tx;
+    uint64_t drops = na1.drops - na0.drops;
+    CHECKF(dreq == 100, "expected 100 Delay_Reqs, got %llu", (unsigned long long)dreq);
+    CHECKF(dresp <= 8, "expected Delay_Resp rate-limited <= 8, got %llu", (unsigned long long)dresp);
+    CHECKF(drops == 0, "expected net_drops == 0, got %llu", (unsigned long long)drops);
+    CHECKF(count_substr(log, "rate-limited Delay_Resp") == 1, "expected 1 rate-limit warning, log: %s", log);
+
+    /* Recovery after +150 ms (> 100 ms window) */
+    run(0.15);
+    ptp_get_stats(A.ptp, &sa0);
+    {
+        uint32_t sec, nsec;
+        dclock_now(A.clk, &sec, &nsec);
+        uint8_t b[124];
+        build_ptp_dreq(b, B.mac, 101, sec, nsec);
+        inject_udp(A.net, ip_b, PTP1_EVENT, PTP1_GROUP, PTP1_EVENT, b, 124, sec, nsec);
+    }
+    run(0.005);
+    ptp_get_stats(A.ptp, &sa1);
+    CHECKF(sa1.dresp_tx - sa0.dresp_tx == 1, "expected Delay_Resp recovery (+1), got +%llu",
+           (unsigned long long)(sa1.dresp_tx - sa0.dresp_tx));
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = getenv("V") ? LOG_DEBUG : LOG_WARN;
@@ -903,6 +975,7 @@ int main(void)
     test_ptp_leader_pin_and_sticky();
     test_leader_skip_listening();
     test_ptp_leader_pin_ip_twostep();
+    test_ptp_dresp_rate_limit();
     /* the PRO1's default: the glide at the loop's 5 ppm/s (the phase moves with it), then locked */
     test_acquisition(50.0, 0, 12.0, 30.0, 13.0, 12);
     test_acquisition(-50.0, 0, 12.0, 30.0, 13.0, 12);

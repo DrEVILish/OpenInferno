@@ -73,7 +73,7 @@ static void run_case(const char *label, int noinf, int owner, int want_rc)
     else CHECKF(cid == 0 && oms == INF_OMS_ID_VALUE, "noinf=2 +0x100=0x%08x +0x1FC=0x%08x", cid, oms);
 
     wr_watch_t w = {
-        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w },
+        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w, 0 },
         inner, 0, 0
     };
     port_t P;
@@ -120,7 +120,7 @@ static void test_nonowner_media_err(void)
     m.iobuild = 32; m.clock_noinf = 1;
     hw_t *inner = model_open(&m);
     wr_watch_t w = {
-        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w },
+        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w, 0 },
         inner, 0, 0
     };
     port_t P;
@@ -153,7 +153,7 @@ static void test_nonowner_media_err(void)
     m.clock_noinf = 0;
     inner = model_open(&m);
     wr_watch_t w2 = {
-        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w2 },
+        { &watch_ops, inner->port_base, inner->clock_base, inner->dclk_base, inner->cs2k_base, inner->sw_stamps, 0, 0, 0, &w2, 0 },
         inner, 0, 0
     };
     port_defaults(&P);

@@ -28,6 +28,7 @@ struct hw {
     int32_t  rx_stamp_ns, tx_stamp_ns;   /* added to the RX / TX SFD stamps (pktq_init: the io build's pipeline) */
     int      stamp_known;    /* pktq_init found the io build (OIOB or OFCP); 0: no build correction, stamp_corr=unknown */
     void    *priv;
+    int      is_model;
 };
 
 static inline uint32_t hw_rd(hw_t *h, uint32_t a) { return h->ops->rd(h, a); }

@@ -3,6 +3,7 @@
 #include "../src/ctl.h"
 #include "../src/daemon.h"
 #include "../src/fpga_model.h"
+#include "../src/ptp.h"
 #include "../src/regs.h"
 #include "../src/util.h"
 #include <errno.h>
@@ -936,6 +937,91 @@ static void test_info_rate_limit(void)
     teardown();
 }
 
+static const struct hw_ops *strict_orig_ops;
+static int strict_wr_cnt;
+static uint32_t strict_rd(hw_t *h, uint32_t addr) { return strict_orig_ops->rd(h, addr); }
+static void strict_wr(hw_t *h, uint32_t addr, uint32_t v) { strict_wr_cnt++; strict_orig_ops->wr(h, addr, v); }
+
+static void test_ctl_strictness(void)
+{
+    TEST("INF-03: ctl_exec rejects malformed arguments, parses rxname safely, and restricts colsrc to model hw");
+    setup();
+    char out[256];
+
+    /* 1. rxname substring collision bugs */
+    CHECK(ctl_exec(&p, "rxname 1 rxname Foo", out, sizeof(out)) == 0);
+    CHECKF(!strcmp(p.rxname[0], "rxname Foo"), "rxname substring bug 1: got '%s'", p.rxname[0]);
+    CHECK(ctl_exec(&p, "rxname 1 1 Kick In", out, sizeof(out)) == 0);
+    CHECKF(!strcmp(p.rxname[0], "1 Kick In"), "rxname substring bug 2: got '%s'", p.rxname[0]);
+
+    /* 2. colsrc must be rejected with 0 hw writes on non-model hw, accepted 1..MAX_CH on model */
+    hw_t *orig_hw = p.hw;
+    strict_orig_ops = orig_hw->ops;
+    struct hw_ops fake_ops = *strict_orig_ops;
+    fake_ops.rd = strict_rd;
+    fake_ops.wr = strict_wr;
+    hw_t fake = { 0 };
+    fake.ops = &fake_ops;
+    fake.port_base = orig_hw->port_base;
+    fake.clock_base = orig_hw->clock_base;
+    fake.dclk_base = orig_hw->dclk_base;
+    fake.cs2k_base = orig_hw->cs2k_base;
+    fake.sw_stamps = orig_hw->sw_stamps;
+    fake.rx_stamp_ns = orig_hw->rx_stamp_ns;
+    fake.tx_stamp_ns = orig_hw->tx_stamp_ns;
+    fake.stamp_known = orig_hw->stamp_known;
+    fake.priv = orig_hw->priv;
+    strict_wr_cnt = 0;
+    p.hw = &fake;
+    CHECKF(ctl_exec(&p, "colsrc 1", out, sizeof(out)) == -1 && !strncmp(out, "err ", 4),
+           "non-model colsrc accepted: out=%s", out);
+    CHECKF(strict_wr_cnt == 0, "non-model colsrc wrote hardware (%d writes)", strict_wr_cnt);
+    p.hw = orig_hw;
+
+    CHECK(ctl_exec(&p, "colsrc 1", out, sizeof(out)) == 0);
+    CHECKF(ctl_exec(&p, "colsrc 0", out, sizeof(out)) == -1, "colsrc 0 accepted");
+    CHECKF(ctl_exec(&p, "colsrc 65", out, sizeof(out)) == -1, "colsrc 65 accepted");
+    CHECKF(ctl_exec(&p, "colsrc abc", out, sizeof(out)) == -1, "colsrc abc accepted");
+
+    /* 3. Strict numeric/enum checks reject junk without mutating state */
+    int lat0 = p.lat_mode, ch0 = p.channels, fs0 = p.fs;
+    static const char *const bad_lat[] = { "latency abc", "latency -1", "latency 0", "latency 99", "latency 1ms" };
+    for (size_t i = 0; i < ARRAY_LEN(bad_lat); i++) {
+        CHECKF(ctl_exec(&p, bad_lat[i], out, sizeof(out)) == -1 && !strncmp(out, "err ", 4),
+               "bad %s accepted: %s", bad_lat[i], out);
+    }
+    CHECK(p.lat_mode == lat0);
+
+    static const char *const bad_ch[] = { "channels 16foo", "channels 0", "channels 999" };
+    for (size_t i = 0; i < ARRAY_LEN(bad_ch); i++) {
+        CHECKF(ctl_exec(&p, bad_ch[i], out, sizeof(out)) == -1 && !strncmp(out, "err ", 4),
+               "bad %s accepted: %s", bad_ch[i], out);
+    }
+    CHECK(p.channels == ch0);
+
+    static const char *const bad_rate[] = { "rate 48000hz", "rate abc" };
+    for (size_t i = 0; i < ARRAY_LEN(bad_rate); i++) {
+        CHECKF(ctl_exec(&p, bad_rate[i], out, sizeof(out)) == -1 && !strncmp(out, "err ", 4),
+               "bad %s accepted: %s", bad_rate[i], out);
+    }
+    CHECK(p.fs == fs0);
+
+    static const char *const bad_other[] = {
+        "unsub 0", "unsub 65", "unsub 1abc",
+        "rxname 0 Foo", "rxname 65 Foo", "rxname 1abc Foo",
+        "mcastdel 0", "mcastdel 1abc",
+        "ptp bogus", "ptp leader bogus"
+    };
+    for (size_t i = 0; i < ARRAY_LEN(bad_other); i++) {
+        CHECKF(ctl_exec(&p, bad_other[i], out, sizeof(out)) == -1 && !strncmp(out, "err ", 4),
+               "bad '%s' accepted: %s", bad_other[i], out);
+    }
+    CHECKF(!strcmp(p.rxname[0], "1 Kick In"), "rxname mutated on rejected call: '%s'", p.rxname[0]);
+    int steer = -1;
+    CHECK(ptp_get_role(p.ptp, &steer) == PTP_ROLE_OFF);
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = LOG_ERR; g_now_ns = vnow;
@@ -953,5 +1039,6 @@ int main(void)
     test_arc_tx_flow_labels();
     test_unknown_opcode();
     test_info_rate_limit();
+    test_ctl_strictness();
     return t_done("test_edges");
 }

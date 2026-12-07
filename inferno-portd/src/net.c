@@ -433,7 +433,9 @@ void net_input(net_t *n, const uint8_t *f, int len, const stamp_t *ts)
         if (n->relay_rx) n->relay_rx(n->relay_ctx, ip, tot);
         break;
     case 1:
-        if (plen >= 8 && pl[0] == 8 && !mc && n->ready) {
+        if (plen >= 8 && pl[0] == 8 && n->ready && dip == n->ip &&
+            sip && sip != 0xFFFFFFFFu && sip != n->ip && (sip >> 28) != 0xE && (sip >> 24) != 127 &&
+            !(n->mask && n->mask != 0xFFFFFFFFu && (sip | n->mask) == 0xFFFFFFFFu)) {
             uint8_t r[1480];
             memcpy(r, pl, (size_t)MIN(plen, 1480));
             r[0] = 0; put16(r + 2, 0); put16(r + 2, inet_csum(r, plen, 0));

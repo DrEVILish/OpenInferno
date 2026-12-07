@@ -291,7 +291,13 @@ static void fm_ds(const fm_t *f, ptp1_ds_t *d)
 
 static int may_lead(const ptp_t *p) { return p->c.role == PTP_ROLE_AUTO || p->c.role == PTP_ROLE_LEADER; }
 static int may_follow(const ptp_t *p) { return p->c.role == PTP_ROLE_AUTO || p->c.role == PTP_ROLE_FOLLOWER; }
-static uint64_t sync_ns(const ptp_t *p) { return (uint64_t)(1e9 * pow(2.0, p->c.log_sync)); }
+static uint64_t sync_ns(const ptp_t *p)
+{
+    int ls = p->c.log_sync;
+    if (ls < -4) ls = -4;
+    if (ls > 4) ls = 4;
+    return ls >= 0 ? (1000000000ull << ls) : (1000000000ull >> -ls);
+}
 
 static void set_state(ptp_t *p, int s, int new_parent)
 {

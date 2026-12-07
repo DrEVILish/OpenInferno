@@ -117,6 +117,11 @@
 #define CS2K_STROBE      0x08    /* IO 0xC8: write 1 to send */
 
 /* ---- the io build's identity, at fixed window offsets (PRO1: --mem-base 0xF20C0000; fpga/docs/xc3s5000.md) */
+#define MR_ID            0x0140  /* HOST page 0 + 0x140 (iowin C0140): media_rate.v, io build 23+; 0 without MEDIA_RATE */
+#define MR_ID_VALUE      0x4F4D5231u   /* "OMR1" */
+#define MR_CTRL          0x0144
+#define MR_STAT          0x0148
+#define MR_FS            0x0150
 #define XBAR_ID          0x0160  /* HOST page 0 + 0x160 (iowin C0160): port_xbar, 8.11.21; 0 without XBAR */
 #define XBAR_ID_VALUE    0x4F584231u   /* "OXB1" */
 #define OIOB_ID          0x01A0  /* HOST page 0 + 0x1A0 (iowin C01A0): the io build block, always built; 0 up to b35 */

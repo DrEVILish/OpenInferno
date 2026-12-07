@@ -498,6 +498,123 @@ static void test_trim(void)
     }
 }
 
+static void test_omr1_media_inc_96k(void)
+{
+    TEST("CLK-01/02: OMR1 builds keep AOIP_MEDIA_INC at 48 kHz base increment at 96 kHz (legacy 2x without OMR1)");
+    g_now_ns = vnow;
+    const double ppb = 50000.0;
+    const double incr = 335544320.0 * (1.0 + ppb * 1e-9);
+    const double minc48 = incr * 48000.0 * 256.0 / 1e9;
+    const double minc96 = incr * 96000.0 * 256.0 / 1e9;
+
+    /* 1. OMR1 present, direct 96 kHz start */
+    {
+        vt = 5000000000ull;
+        model_cfg_t m = { 0 };
+        m.id = 1; m.maxlat = 3; m.port_base = 0x1000; m.clock_base = 0x1000;
+        m.dclk_base = 0xFFFFFFFFu; m.cs2k_base = 0xFFFFFFFFu; m.phy_fd = -1;
+        m.media_rate = 1;
+        hw_t *h = model_open(&m);
+        CHECK(hw_rd(h, MR_ID) == MR_ID_VALUE);
+        hw_wr(h, MR_CTRL, 1);
+        dclock_cfg_t c = { 1, 96000, 0, 0, 0, 0, 0, 0 };
+        dclock_t *d = dclock_new(h, &c);
+        dclock_set_mode(d, DCLK_FOLLOWER);
+        dclock_set_freq(d, ppb);
+        double sm = 0; int dith = 1;
+        const int N = 10000;
+        for (int k = 0; k < N; k++) {
+            vt += 1000000ull;
+            dclock_tick(d, vt);
+            double rm = clk_rd(h, AOIP_MEDIA_INC);
+            dith &= (rm == floor(minc48) || rm == ceil(minc48));
+            sm += rm;
+        }
+        dclock_stats_t s; model_stats_t st;
+        dclock_get_stats(d, &s); model_get_stats(h, &st);
+        CHECKF(dith && fabs(sm / N - minc48) < 1e-4, "OMR1 direct 96k: avg MEDIA_INC %.6f want %.6f (dith=%d)",
+               sm / N, minc48, dith);
+        CHECKF(s.media_loads == 1 && fabs(s.media_err) < 1.5, "OMR1 direct 96k: loads=%llu err=%.2f",
+               (unsigned long long)s.media_loads, s.media_err);
+        CHECKF(fabs(st.media_pos - st.tod_s * 96000.0) < 1.5, "OMR1 direct 96k: pos=%.2f tod*96k=%.2f",
+               st.media_pos, st.tod_s * 96000.0);
+        dclock_free(d); h->ops->close(h);
+    }
+
+    /* 2. OMR1 present, live 48 -> 96 kHz switch */
+    {
+        vt = 5000000000ull;
+        model_cfg_t m = { 0 };
+        m.id = 1; m.maxlat = 3; m.port_base = 0x1000; m.clock_base = 0x1000;
+        m.dclk_base = 0xFFFFFFFFu; m.cs2k_base = 0xFFFFFFFFu; m.phy_fd = -1;
+        m.media_rate = 1;
+        hw_t *h = model_open(&m);
+        dclock_cfg_t c = { 1, 48000, 0, 0, 0, 0, 0, 0 };
+        dclock_t *d = dclock_new(h, &c);
+        dclock_set_mode(d, DCLK_FOLLOWER);
+        dclock_set_freq(d, ppb);
+        for (int k = 0; k < 5000; k++) { vt += 1000000ull; dclock_tick(d, vt); }
+        hw_wr(h, MR_CTRL, 1);
+        dclock_set_rate(d, 96000);
+        vt += 1000000ull;
+        dclock_tick(d, vt);   /* executes the 96 kHz media load */
+        model_stats_t st0, st1;
+        model_get_stats(h, &st0);
+        double sm = clk_rd(h, AOIP_MEDIA_INC);
+        int dith = (sm == floor(minc48) || sm == ceil(minc48));
+        const int N = 9500;
+        for (int k = 1; k < N; k++) {
+            vt += 1000000ull;
+            dclock_tick(d, vt);
+            double rm = clk_rd(h, AOIP_MEDIA_INC);
+            dith &= (rm == floor(minc48) || rm == ceil(minc48));
+            sm += rm;
+        }
+        dclock_stats_t s;
+        dclock_get_stats(d, &s); model_get_stats(h, &st1);
+        CHECKF(dith && fabs(sm / N - minc48) < 1e-4, "OMR1 live 48->96k: avg MEDIA_INC %.6f want %.6f (dith=%d)",
+               sm / N, minc48, dith);
+        CHECKF(s.media_loads == 2 && fabs(s.media_err) < 1.5, "OMR1 live 48->96k: loads=%llu err=%.2f",
+               (unsigned long long)s.media_loads, s.media_err);
+        CHECKF(fabs((st1.media_pos - st0.media_pos) - (st1.tod_s - st0.tod_s) * 96000.0) < 1.5,
+               "OMR1 live 48->96k: dpos=%.2f dtod*96k=%.2f",
+               st1.media_pos - st0.media_pos, (st1.tod_s - st0.tod_s) * 96000.0);
+        dclock_free(d); h->ops->close(h);
+    }
+
+    /* 3. Legacy build without OMR1 at 96 kHz keeps writing 2x minc96 */
+    {
+        vt = 5000000000ull;
+        model_cfg_t m = { 0 };
+        m.id = 1; m.maxlat = 3; m.port_base = 0x1000; m.clock_base = 0x1000;
+        m.dclk_base = 0xFFFFFFFFu; m.cs2k_base = 0xFFFFFFFFu; m.phy_fd = -1;
+        m.media_rate = 0;
+        hw_t *h = model_open(&m);
+        CHECK(hw_rd(h, MR_ID) == 0);
+        hw_wr(h, h->clock_base + INF_MEDIA_FS, 96000);
+        dclock_cfg_t c = { 1, 96000, 0, 0, 0, 0, 0, 0 };
+        dclock_t *d = dclock_new(h, &c);
+        dclock_set_mode(d, DCLK_FOLLOWER);
+        dclock_set_freq(d, ppb);
+        double sm = 0; int dith = 1;
+        const int N = 10000;
+        for (int k = 0; k < N; k++) {
+            vt += 1000000ull;
+            dclock_tick(d, vt);
+            double rm = clk_rd(h, AOIP_MEDIA_INC);
+            dith &= (rm == floor(minc96) || rm == ceil(minc96));
+            sm += rm;
+        }
+        dclock_stats_t s; model_stats_t st;
+        dclock_get_stats(d, &s); model_get_stats(h, &st);
+        CHECKF(dith && fabs(sm / N - minc96) < 1e-4, "legacy 96k: avg MEDIA_INC %.6f want %.6f (dith=%d)",
+               sm / N, minc96, dith);
+        CHECKF(s.media_loads == 1 && fabs(s.media_err) < 1.5, "legacy 96k: loads=%llu err=%.2f",
+               (unsigned long long)s.media_loads, s.media_err);
+        dclock_free(d); h->ops->close(h);
+    }
+}
+
 int main(void)
 {
     g_log_level = LOG_WARN;
@@ -509,6 +626,7 @@ int main(void)
     test_model_regs();
     test_dclock_model();
     test_trim();
+    test_omr1_media_inc_96k();
     /* a port on the model, for the protocol handlers */
     g_now_ns = vnow;
     static port_t P;

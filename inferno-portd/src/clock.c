@@ -202,6 +202,7 @@ struct dclock {
     uint64_t trim_hold_until;  /* hold leader_ppb for >1 s after entering DCLK_LEADER so F->L respects 1 ppm/s rolling slew */
     uint64_t next_audio, next_check, last_cs_write;
     int      loaded;
+    int      media_rate;
     void   (*onload)(void *);
     void    *onload_ctx;
     dclock_stats_t st;
@@ -247,6 +248,10 @@ dclock_t *dclock_new(hw_t *h, const dclock_cfg_t *c)
     d->mode = DCLK_LEADER;
     d->cs_ratio = d->c.cs2k_r0;
     aloop_init(&d->al, d->c.fs);
+    if (d->c.owner && hw_rd(h, MR_ID) == MR_ID_VALUE) {
+        d->media_rate = 1;
+        LOGI("desk clock: media_rate (OMR1) present, keeping AOIP_MEDIA_INC at 48 kHz base increment");
+    }
     if (d->c.owner && has_dclk(d)) {
         if (hw_rd(h, h->dclk_base + FP_ID) == FP_ID_VALUE) hw_wr(h, h->dclk_base + FP_CTRL, 3);
         else { LOGW("fs_phase not found: no audio loop"); d->c.audio_loop = 0; }
@@ -383,7 +388,7 @@ static void write_incs(dclock_t *d)
 {
     double f = dclock_freq(d) * 1e-9;
     double incr = INCR_NOMINAL * (1.0 + f);
-    double minc = incr * (double)d->c.fs * 256.0 / 1e9;
+    double minc = incr * (double)(d->media_rate ? 48000 : d->c.fs) * 256.0 / 1e9;
     double ib = floor(incr), mb = floor(minc);
     d->incr_acc += incr - ib;
     d->minc_acc += minc - mb;

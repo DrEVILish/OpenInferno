@@ -129,6 +129,11 @@ static double desk_rate(const model_t *m)
     return (double)m->media_fs * (1.0 + m->c.desk_ppm * 1e-6) * m->desk_ratio_rel * 1e-9;   /* frames per ns */
 }
 
+static uint32_t eff_media_inc(const model_t *m)
+{
+    return (m->c.media_rate && m->media_fs > 50000) ? (m->media_inc << 1) : m->media_inc;
+}
+
 static void advance_ticks(model_t *m, uint64_t ticks)
 {
     uint64_t f = (uint64_t)m->frac24 + ticks * (m->incr & 0xFFFFFFu);
@@ -137,7 +142,7 @@ static void advance_ticks(model_t *m, uint64_t ticks)
     uint64_t ns = (uint64_t)m->ns + nsadd;
     m->sec += ns / 1000000000ull;
     m->ns = (uint32_t)(ns % 1000000000ull);
-    uint64_t t = (uint64_t)m->nco + ticks * (uint64_t)m->media_inc;
+    uint64_t t = (uint64_t)m->nco + ticks * (uint64_t)eff_media_inc(m);
     uint32_t samples = (uint32_t)(t >> 32);
     m->nco = (uint32_t)t;
     m->media_ts += samples;
@@ -165,7 +170,8 @@ static void advance(model_t *m)
         m->fp_frames += (uint32_t)(floor(m->desk_pos) - floor(before));
         double back_ns = (m->desk_pos - floor(m->desk_pos)) / desk_rate(m);
         double back_ticks = back_ns * tick_rate(m);
-        double minc = m->media_inc ? (double)m->media_inc : 1.0;
+        uint32_t emi = eff_media_inc(m);
+        double minc = emi ? (double)emi : 1.0;
         double pos_now = (double)m->media_ts + (double)m->nco / 4294967296.0;
         double pos_edge = pos_now - back_ticks * minc / 4294967296.0;
         double fl = floor(pos_edge);
@@ -856,6 +862,9 @@ static uint32_t m_rd1(hw_t *h, uint32_t a)
     }
     if (a == OIOB_ID) return m->c.oiob_info ? OIOB_ID_VALUE : 0;
     if (a == OIOB_INFO) return m->c.oiob_info;
+    if (a == MR_ID) return m->c.media_rate ? MR_ID_VALUE : 0;
+    if (a == MR_STAT) return m->c.media_rate ? (m->media_fs > 50000 ? 1u : 0u) : 0;
+    if (a == MR_FS) return m->c.media_rate ? (m->media_fs > 50000 ? 96000u : 48000u) : 0;
     if (a == XBAR_ID) return m->c.xbar ? XBAR_ID_VALUE : 0;
     if (a == FCAP_ID) return m->c.iobuild ? FCAP_ID_VALUE : 0;
     if (a == FCAP_INFO) return m->c.iobuild ? 0x01000000u | ((uint32_t)m->c.iobuild << 16) : 0;
@@ -873,6 +882,7 @@ static void m_wr1(hw_t *h, uint32_t a, uint32_t v)
 {
     model_t *m = h->priv;
     advance(m);
+    if (m->c.media_rate && a == MR_CTRL) { m->media_fs = (v & 1) ? 96000 : 48000; return; }
     if (a >= m->c.port_base && a < m->c.port_base + 0x1000) {
         uint32_t o = a - m->c.port_base;
         if (o < 0x100) aoip_wr(m, m->c.port_base, o, v);

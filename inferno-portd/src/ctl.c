@@ -11,6 +11,8 @@
  *   clockmode leader|follow    leader - Desk leads, follow - Sync to Dante: the live clock mode switch (the desk clock
  *                              owner only), saved
  *   status                     key=value lines            quit
+ *   gapreset                   zero loop_gap_win_us (the worst poll-loop gap since the reset; loop_gap_max_us and
+ *                              loop_gap_max_at_ms stay since start)
  * Part of OpenProSeries inferno-portd. Licence: GPL-3.0-or-later.
  */
 #include "ctl.h"
@@ -129,7 +131,8 @@ static void status(port_t *p, char *o, size_t sz)
              rs.open ? "open" : "closed", (unsigned long long)rs.rx_pkts, (unsigned long long)rs.tx_pkts,
              (unsigned long long)rs.rx_drops, (unsigned long long)rs.tx_denied);
     }
-    outf(o, sz, "loop_gap_max_us=%llu\n", (unsigned long long)(p->tick_gap_max / 1000));
+    outf(o, sz, "loop_gap_max_us=%llu\nloop_gap_max_at_ms=%llu\nloop_gap_win_us=%llu\n", (unsigned long long)(p->tick_gap_max / 1000),
+         (unsigned long long)(p->tick_gap_max_at / 1000000), (unsigned long long)(p->tick_gap_win / 1000));
 }
 
 static const char *sub_status_name(int st)
@@ -175,6 +178,8 @@ int ctl_exec(port_t *p, const char *line, char *out, size_t sz)
     char cmd[32] = "", a[128] = "", b[128] = "";
     int n = sscanf(line, "%31s %127s %127s", cmd, a, b);
     if (n < 1) { outf(out, sz, "err empty\n"); return -1; }
+    snprintf(p->ctl_last, sizeof(p->ctl_last), "%.15s", cmd);
+    p->ctl_last_at = g_now();
     if (!strcmp(cmd, "status")) { status(p, out, sz); outf(out, sz, "ok\n"); return 0; }
     if (!strcmp(cmd, "subs")) { subs_list(p, out, sz); outf(out, sz, "ok\n"); return 0; }
     if (!strcmp(cmd, "relay")) {
@@ -321,6 +326,12 @@ int ctl_exec(port_t *p, const char *line, char *out, size_t sz)
         int m = !strcmp(a, "leader") ? CLOCKMODE_LEADER : !strcmp(a, "follow") ? CLOCKMODE_FOLLOW : 0;
         if (!m) { outf(out, sz, "err leader or follow\n"); return -1; }
         if (port_set_clockmode(p, m)) { outf(out, sz, "err clockmode needs the desk clock owner (--owner)\n"); return -1; }
+        outf(out, sz, "ok\n");
+        return 0;
+    }
+    if (!strcmp(cmd, "gapreset")) {
+        if (n != 1) { outf(out, sz, "err gapreset takes no arguments\n"); return -1; }
+        p->tick_gap_win = 0;
         outf(out, sz, "ok\n");
         return 0;
     }

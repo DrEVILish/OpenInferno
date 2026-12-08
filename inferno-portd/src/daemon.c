@@ -23,6 +23,7 @@ static void clock_mute(void *ctx)
 int portd_start(port_t *p, hw_t *hw, const portd_opts_t *o)
 {
     p->hw = hw;
+    p->started_at = g_now();
     if (o->ptp_steer && !o->clock_owner) {   /* dclock_step / write_incs act only for the owner: the steps would vanish */
         LOGE("--steer needs --owner (only the desk clock owner can step or steer the clock)");
         return -1;

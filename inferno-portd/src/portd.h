@@ -141,6 +141,11 @@ typedef struct port {
     int      changed_rx[MAX_CH];     /* channels for the next change notification */
     int      any_changed;
     uint64_t last_tick, tick_gap_max;   /* port_tick's worst gap (ns): how long cpu_pktq went undrained */
+    uint64_t tick_gap_win;           /* the worst gap since ctl gapreset (ns; CLK-06 judges one storm window) */
+    uint64_t tick_gap_max_at;        /* when tick_gap_max was last raised (ns since portd_start) */
+    uint64_t started_at, ticks, gap_warn_at, saved_at;
+    char     ctl_last[16];           /* the last ctl verb and when: named in the loop-gap WARN */
+    uint64_t ctl_last_at;
     int      drift_alarm;            /* non-owner: |media_err| over the subscription margin (ctl status media_drift_alarm) */
     uint64_t drift_warn_at;
 } port_t;

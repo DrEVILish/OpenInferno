@@ -409,6 +409,8 @@ void mdns_tick(mdns_t *m, uint64_t now)
     for (int i = 0; i < NCACHE; i++) if (m->cache[i].used && m->cache[i].expires < now) m->cache[i].used = 0;
 }
 
+int mdns_announcing(const mdns_t *m) { return m->next_announce != 0; }
+
 void mdns_query(mdns_t *m, const char *fqdn, uint16_t qtype)
 {
     if (!net_ready(m->n)) return;

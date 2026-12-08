@@ -1036,6 +1036,50 @@ static int ctl_connect_nb(const char *path)
     return fd;
 }
 
+static int count_str(const char *s, const char *what)
+{
+    int n = 0;
+    for (const char *q = s; (q = strstr(q, what)) != NULL; q += strlen(what)) n++;
+    return n;
+}
+
+static void test_loop_gap_window(void)
+{
+    TEST("CLK-06: loop_gap_win_us since gapreset; loop_gap_max_us / loop_gap_max_at_ms since start; one rate-limited WARN");
+    setup();
+    static char out[8192];
+    char log[4096];
+    log_begin();
+    now += 1000000ull; port_tick(&p, now);    /* the first tick: no gap yet */
+    now += 1000000ull; port_tick(&p, now);    /* 1 ms */
+    now += 20000000ull; port_tick(&p, now);   /* 20 ms, 22 ms after portd_start */
+    CHECKF(ctl_exec(&p, "gapreset", out, sizeof(out)) == 0 && !strcmp(out, "ok\n"), "gapreset: %s", out);
+    now += 2000000ull; port_tick(&p, now);    /* 2 ms: the only gap in the window */
+    log_end(log, sizeof(log));
+    CHECKF(count_str(log, "poll loop gap") == 1, "want one WARN for the 20 ms gap: %s", log);
+    CHECKF(strstr(log, "poll loop gap 20.0 ms at 22 ms since start") != NULL, "log: %s", log);
+    CHECK(ctl_exec(&p, "status", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "\nloop_gap_win_us=2000\n") != NULL, "status: %s", out);
+    CHECKF(strstr(out, "\nloop_gap_max_us=20000\n") != NULL, "status: %s", out);
+    CHECKF(strstr(out, "\nloop_gap_max_at_ms=22\n") != NULL, "status: %s", out);
+
+    /* a worse gap 0.3 s after the WARN: the new worst is recorded, its WARN is rate-limited */
+    log_begin();
+    now += 300000000ull; port_tick(&p, now);
+    log_end(log, sizeof(log));
+    CHECKF(count_str(log, "poll loop gap") == 0, "WARN not rate-limited: %s", log);
+    CHECK(ctl_exec(&p, "status", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "\nloop_gap_max_us=300000\n") != NULL && strstr(out, "\nloop_gap_max_at_ms=324\n") != NULL, "status: %s", out);
+
+    /* PR #69 strictness: the exact token, no arguments; a refused form leaves the window alone */
+    static const char *const bad[] = { "gapreset now", "gapreset 0", "gapresetx", "GAPRESET" };
+    for (size_t i = 0; i < ARRAY_LEN(bad); i++)
+        CHECKF(ctl_exec(&p, bad[i], out, sizeof(out)) == -1 && !strncmp(out, "err ", 4), "bad '%s' accepted: %s", bad[i], out);
+    CHECK(ctl_exec(&p, "status", out, sizeof(out)) == 0);
+    CHECKF(strstr(out, "\nloop_gap_win_us=300000\n") != NULL, "a refused gapreset reset the window: %s", out);
+    teardown();
+}
+
 static void test_ctl_socket_hardening(void)
 {
     TEST("INF-03: ctl socket uses 0600 perms, evicts idle slots > 2 s, and disconnects idle clients > 30 s");
@@ -1129,5 +1173,6 @@ int main(void)
     test_info_rate_limit();
     test_ctl_strictness();
     test_ctl_socket_hardening();
+    test_loop_gap_window();
     return t_done("test_edges");
 }

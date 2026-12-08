@@ -34,6 +34,8 @@ int     mdns_add(mdns_t *m, const mdns_svc_t *s);
 void    mdns_remove(mdns_t *m, const char *inst, const char *type);
 void    mdns_remove_all(mdns_t *m);
 void    mdns_tick(mdns_t *m, uint64_t now);
+/* 1 while services still have announcements to send (a burst of up to 48 a tick) */
+int     mdns_announcing(const mdns_t *m);
 
 /* resolver: sends a query (rate-limited per name) and reads the cache */
 void    mdns_query(mdns_t *m, const char *fqdn, uint16_t qtype);

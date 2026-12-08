@@ -352,9 +352,37 @@ static void drift_check(port_t *p, uint64_t now)
     p->drift_alarm = over;
 }
 
+#define GAP_WARN_NS 5000000ull   /* CLK-06's loop-gap bar */
+
+/* the gap since the previous tick: the worst since start (and when), the worst since ctl gapreset. A new worst over the
+ * bar names what the loop had just done, from state it keeps anyway (no profiler); at most one WARN a second */
+static void tick_gap(port_t *p, uint64_t now)
+{
+    p->ticks++;
+    if (!p->last_tick) return;
+    uint64_t g = now - p->last_tick;
+    if (g > p->tick_gap_win) p->tick_gap_win = g;
+    if (g <= p->tick_gap_max) return;
+    p->tick_gap_max = g;
+    p->tick_gap_max_at = now - p->started_at;
+    if (g <= GAP_WARN_NS || (p->gap_warn_at && now - p->gap_warn_at < 1000000000ull)) return;
+    p->gap_warn_at = now;
+    ptp_stats_t s;
+    memset(&s, 0, sizeof(s));
+    if (p->ptp) ptp_get_stats(p->ptp, &s);
+    net_stats_t ns;
+    net_get_stats(p->net, &ns);
+    LOGW("poll loop gap %.1f ms at %llu ms since start (tick %llu; net ready %d, mDNS announcing %d, PTP %s, clock ready %d, "
+         "net rx %llu tx %llu, last ctl '%s' %lld ms before, state saved %lld ms before)", g / 1e6,
+         (unsigned long long)(p->tick_gap_max_at / 1000000), (unsigned long long)p->ticks, net_ready(p->net),
+         mdns_announcing(p->mdns), p->ptp ? ptp_state_name(s.state) : "off", p->clock_ready, (unsigned long long)ns.rx,
+         (unsigned long long)ns.tx, p->ctl_last, p->ctl_last_at ? (long long)((now - p->ctl_last_at) / 1000000) : -1ll,
+         p->saved_at ? (long long)((now - p->saved_at) / 1000000) : -1ll);
+}
+
 void port_tick(port_t *p, uint64_t now)
 {
-    if (p->last_tick && now - p->last_tick > p->tick_gap_max) p->tick_gap_max = now - p->last_tick;
+    tick_gap(p, now);
     p->last_tick = now;
     p->hw->ops->service(p->hw);
     int was = net_ready(p->net);
@@ -385,6 +413,7 @@ void port_tick(port_t *p, uint64_t now)
     if (p->dirty && p->state_path[0] && now >= p->next_save) {
         if (settings_save(p) == 0) p->dirty = 0;
         p->next_save = now + 1000000000ull;
+        p->saved_at = g_now();
     }
 }
 

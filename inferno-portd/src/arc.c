@@ -238,6 +238,7 @@ int arc_handle(port_t *p, const uint8_t *req, int len, uint8_t *out, int max)
     uint16_t op = get16(req + 6);
     if (get16(req + 8) != 0) return refuse_unsupported("ARC", &last_log, req, len, out, max);
     bbuf_t *b = malloc(sizeof(bbuf_t));
+    if (!b) return 0;
     int r = 0;
     chctx_t cx = { 0, 0 };
     switch (op) {

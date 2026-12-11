@@ -139,9 +139,18 @@ static int handle_flow(const port_t *p, const uint8_t *h, int *f)
     return 1;
 }
 
+static int is_valid_unicast_target(uint32_t rip, uint32_t sip, uint32_t mask, uint16_t rport)
+{
+    if (rport == 0 || rip == 0 || rip == 0xffffffffu) return 0;
+    if (rip != sip) return 0;
+    const uint32_t hi = rip >> 24;
+    if (hi == 0 || hi == 127 || hi >= 224) return 0; /* 0/8, 127/8 loopback, 224/4 multicast, 240/4 reserved */
+    if (mask != 0 && mask != 0xffffffffu && ((rip | mask) == 0xffffffffu || (rip & ~mask) == 0)) return 0;
+    return 1;
+}
+
 int flowctl_handle(port_t *p, uint32_t sip, const uint8_t *req, int len, uint8_t *out, int max)
 {
-    (void)sip;
     if (len < RR_HDR || get16(req + 8) != 0) return 0;
     int tl = get16(req + 2);
     if (tl >= RR_HDR && tl < len) len = tl;
@@ -181,6 +190,7 @@ int flowctl_handle(port_t *p, uint32_t sip, const uint8_t *req, int len, uint8_t
         char ipb[16];
         LOGI("%s requests flow %s: %d ch, %u Hz, %u bit, fpp %d, to %s:%u", host, flow, nch, rate, bits, fpp, ip_str(rip, ipb), rport);
         if (bad) { code = FC_BAD_REQUEST; break; }
+        if (!is_valid_unicast_target(rip, sip, p->net ? net_mask(p->net) : 0, rport)) { code = FC_BAD_REQUEST; break; }
         if (rate != (uint32_t)p->fs) { code = FC_RATE_MISMATCH; break; }
         if (bits != 24 && bits != 32) { code = FC_BAD_REQUEST; break; }   /* 16 bit: no TX dither yet (inferno.md 11.8) */
         if (fpp > 256) { code = FC_BAD_REQUEST; break; }

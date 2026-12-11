@@ -119,7 +119,7 @@ static void test_mac_refresh(void)
     uint8_t q[600], out[64]; uint16_t ch = 1;
     int n = fc_build_request(&p, 1, 48000, 24, 8, &ch, 1, 50000, "edge", q, sizeof(q));
     put32(q + get16(q + RR_HDR + 14) + 4, IP4(192, 0, 2, 11));
-    CHECK(flowctl_handle(&p, p.cfg_ip, q, n, out, sizeof(out)) == RR_HDR + 6);
+    CHECK(flowctl_handle(&p, IP4(192, 0, 2, 11), q, n, out, sizeof(out)) == RR_HDR + 6);
     int f = (int)get32(out + RR_HDR); CHECK(f >= 0 && f < NTXF);
     if (f >= 0 && f < NTXF) {
         CHECK(p.tx[f].programmed); CHECK(tbl_read(p.hw, TBL_TX(f, 2)) == get32(a + 2));
@@ -1154,6 +1154,35 @@ static void test_ctl_socket_hardening(void)
     teardown();
 }
 
+static void test_flowctl_reflection_hardening(void)
+{
+    TEST("flowctl rejects spoofed, multicast, loopback, broadcast, and subnet broadcast rip");
+    setup();
+    uint8_t q[600], out[64];
+    uint16_t ch[2] = { 1, 2 };
+    int n = fc_build_request(&p, 1, 48000, 24, 16, ch, 2, 50000, "1_0", q, sizeof(q));
+    int m = flowctl_handle(&p, IP4(192, 0, 2, 99), q, n, out, sizeof(out));
+    CHECK(m >= RR_HDR && get16(out + 8) == 0x0302);
+    int rd = get16(q + 10 + 14);
+    put32(q + rd + 4, IP4(239, 69, 1, 1));
+    m = flowctl_handle(&p, IP4(239, 69, 1, 1), q, n, out, sizeof(out));
+    CHECK(m >= RR_HDR && get16(out + 8) == 0x0302);
+    put32(q + rd + 4, IP4(127, 0, 0, 1));
+    m = flowctl_handle(&p, IP4(127, 0, 0, 1), q, n, out, sizeof(out));
+    CHECK(m >= RR_HDR && get16(out + 8) == 0x0302);
+    put32(q + rd + 4, 0xffffffffu);
+    m = flowctl_handle(&p, 0xffffffffu, q, n, out, sizeof(out));
+    CHECK(m >= RR_HDR && get16(out + 8) == 0x0302);
+    net_set_ip(p.net, IP4(192, 0, 2, 10), IP4(255, 255, 255, 0), 0);
+    put32(q + rd + 4, IP4(192, 0, 2, 255));
+    m = flowctl_handle(&p, IP4(192, 0, 2, 255), q, n, out, sizeof(out));
+    CHECK(m >= RR_HDR && get16(out + 8) == 0x0302);
+    put32(q + rd + 4, IP4(192, 0, 2, 0));
+    m = flowctl_handle(&p, IP4(192, 0, 2, 0), q, n, out, sizeof(out));
+    CHECK(m >= RR_HDR && get16(out + 8) == 0x0302);
+    teardown();
+}
+
 int main(void)
 {
     g_log_level = LOG_ERR; g_now_ns = vnow;
@@ -1174,5 +1203,6 @@ int main(void)
     test_ctl_strictness();
     test_ctl_socket_hardening();
     test_loop_gap_window();
+    test_flowctl_reflection_hardening();
     return t_done("test_edges");
 }
